@@ -41,3 +41,7 @@ Ein Filter grenzt die Auswahl ein, zum Beispiel `node scripts/external-tests.mjs
 Aufbau und Timing-Modell: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 Das TIA-Modell orientiert sich am Emulator [missingno](https://github.com/ajoneil/missingno) (MIT-Lizenz), siehe [Lizenzhinweis](public/THIRD_PARTY_NOTICES.txt).
+
+## Lizenz
+
+[MIT](LICENSE)
