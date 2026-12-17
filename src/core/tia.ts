@@ -157,7 +157,7 @@ export class Tia implements Stateful {
   private readonly hm = new Uint8Array(5);
   /** Objects still receiving HMOVE pulses (bit i = object i of `hm`). */
   private moving = 0;
-  /** 4 bit HMOVE pulse counter. */
+  /** HMOVE pulse counter 0..15; 16 = finished, the comparators then see 0 until the next HMOVE. */
   private hmCounter = 0;
   /** Set by the HMOVE strobe, cleared at the end of the line; extends HBLANK when set at hpos 68. */
   private hmoveLatch = false;
@@ -265,22 +265,31 @@ export class Tia implements Stateful {
 
   private visiblePixel(x: number): void {
     if ((x & 3) === 0) this.latchPf(x);
-    const m = this.p0.pixel() | (this.m0.pixel() << 1) | (this.p1.pixel() << 2)
-      | (this.m1.pixel() << 3) | (this.bl.pixel() << 4) | (this.pfBit << 5);
+    const mv = this.moving;
+    const phase = x & 3; // equals hpos & 3
+    const m = this.p0.pixel() | (this.p1.pixel() << 2) | (this.pfBit << 5)
+      | ((mv & 4 ? this.m0.pixelPulsed(phase) : this.m0.pixel()) << 1)
+      | ((mv & 8 ? this.m1.pixelPulsed(phase) : this.m1.pixel()) << 3)
+      | ((mv & 16 ? this.bl.pixelPulsed(phase) : this.bl.pixel()) << 4);
     this.cx |= COLLISION[m];
     this.pixels[this.rowBase + x] = this.blankOut
       ? 0
       : this.colors[PRIORITY[m | this.prioMode | (x >= 80 ? PRIO_RIGHT : 0)]];
-    this.m0.motion();
-    this.m1.motion();
-    this.bl.motion();
+    if (mv & 4) this.m0.motionPulsed(phase); else this.m0.motion();
+    if (mv & 8) this.m1.motionPulsed(phase); else this.m1.motion();
+    if (mv & 16) this.bl.motionPulsed(phase); else this.bl.motion();
     if (this.p0.motion() && this.m0.resmp) this.m0.c = 4;
     if (this.p1.motion() && this.m1.resmp) this.m1.c = 4;
   }
 
-  /** One HMOVE pulse slot (every 4 colour clocks while pulses are pending). */
+  /**
+   * One HMOVE pulse slot (every 4 colour clocks while pulses are pending). An object stops when its
+   * HMxx comparator matches the counter. The counter runs through once and then rests, so a value
+   * changed to one that has already passed never matches: the object keeps getting 17 extra clocks
+   * in every HBLANK until HMxx is set to the resting value ($8x) or HMOVE is strobed again.
+   */
   private hmoveTick(blank: boolean): void {
-    const ctr = this.hmCounter;
+    const ctr = this.hmCounter & 15;
     const hm = this.hm;
     let mv = this.moving;
     // Missiles before players so a RESMP reset triggered by a player pulse wins.
@@ -296,7 +305,7 @@ export class Tia implements Stateful {
       else if (blank && this.p1.motion() && this.m1.resmp) this.m1.c = 4;
     }
     this.moving = mv;
-    this.hmCounter = (ctr + 1) & 15;
+    if (this.hmCounter < 16) this.hmCounter++;
   }
 
   private endLine(): void {
@@ -441,12 +450,13 @@ export class Tia implements Stateful {
   /**
    * Counter value loaded by RESxx. In the visible area the object then draws 5 (player) / 4
    * (missile, ball) pixels after the strobe. During HBLANK the counter is held two counts
-   * further (player at pixel 3, missile/ball at 2); in the HMOVE-extended part of HBLANK one count.
+   * further (player at pixel 3, missile/ball at 2). A strobe in the last 3 clocks of an HBLANK
+   * extended by HMOVE is released too late for the first motion clock and loses one count.
    */
   private resetValue(): number {
     const h = this.hp;
     if (h < 68) return 2;
-    if (h < 76 && (h === 68 ? this.hmoveLatch : this.extBlank)) return 1;
+    if (h < 76 && (h === 68 ? this.hmoveLatch : this.extBlank)) return h < 73 ? 2 : 1;
     return 0;
   }
 

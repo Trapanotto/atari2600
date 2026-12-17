@@ -103,13 +103,70 @@ export class Player {
 /** Render counter value meaning "not drawing". */
 const IDLE = 100;
 
-export class Missile {
+/**
+ * Common drawing logic of missiles and ball: a solid bar of 1, 2, 4 or 8 clocks.
+ *
+ * While HMOVE pulses are still pending in the visible area (the comparator never matched, see
+ * Tia.hmoveTick), the pulse train on every 4th colour clock is ORed with the regular motion clock.
+ * It cannot add a count there, but it disturbs the width logic depending on the phase (colour
+ * clock & 3) at which the bar would start:
+ *   phase 0, 1: normal start, the bar is cut off after phase 1
+ *   phase 2:    no pixel at all
+ *   phase 3:    narrow bars start one clock early and are 2 clocks wide
+ * With 17 pulses per HBLANK the phase moves by one each line, which gives the four line pattern
+ * of the Cosmic Ark star field.
+ */
+abstract class Bar {
+  /** Position counter 0..159. */
   c = 0;
   /** Clocks since the draw start minus 4; drawn while 0 <= r < width. */
   r = IDLE;
+  width = 1;
+
+  protected abstract get visible(): boolean;
+  protected abstract startsAt(c: number): boolean;
+
+  pixel(): number {
+    const r = this.r;
+    return r >= 0 && r < this.width && this.visible ? 1 : 0;
+  }
+
+  /** pixel() while HMOVE pulses interfere; phase = colour clock & 3. */
+  pixelPulsed(phase: number): number {
+    const r = this.r;
+    const on = r >= 0 ? r < (this.width === 1 ? 2 : this.width) : r === -1 && phase === 2 && this.width < 4;
+    return on && this.visible ? 1 : 0;
+  }
+
+  motion(): void {
+    if (this.r < IDLE && ++this.r >= this.width) this.r = IDLE;
+    this.count();
+  }
+
+  /** Regular motion clock in the visible area while HMOVE pulses interfere. */
+  motionPulsed(phase: number): void {
+    if (this.r < IDLE) {
+      let width = this.width;
+      if (phase === 1) width = 0;
+      else if (phase === 2) {
+        if (width === 1) width = 2;
+        if (this.r === -1 && this.width < 4) this.r++;
+      }
+      if (++this.r >= width && this.r >= 0) this.r = IDLE;
+    }
+    this.count();
+  }
+
+  private count(): void {
+    const c = this.c === 159 ? 0 : this.c + 1;
+    this.c = c;
+    if (this.startsAt(c)) this.r = -4;
+  }
+}
+
+export class Missile extends Bar {
   /** Full NUSIZ register (copies in bits 0-2, width in bits 4-5). */
   nusiz = 0;
-  width = 1;
   enabled = false;
   resmp = false;
 
@@ -122,18 +179,8 @@ export class Missile {
     this.width = 1 << ((v >> 4) & 3);
   }
 
-  pixel(): number {
-    const r = this.r;
-    return this.enabled && !this.resmp && r >= 0 && r < this.width ? 1 : 0;
-  }
-
-  motion(): void {
-    if (this.r < IDLE) this.r++;
-    let c = this.c + 1;
-    if (c === 160) c = 0;
-    this.c = c;
-    if (c === 0 || copyStart(this.nusiz, c)) this.r = -4;
-  }
+  protected get visible(): boolean { return this.enabled && !this.resmp; }
+  protected startsAt(c: number): boolean { return c === 0 || copyStart(this.nusiz, c); }
 
   saveState(w: StateWriter): void {
     w.u8(this.c); w.i32(this.r); w.u8(this.nusiz); w.u8(this.width); w.bool(this.enabled); w.bool(this.resmp);
@@ -144,10 +191,7 @@ export class Missile {
   }
 }
 
-export class Ball {
-  c = 0;
-  r = IDLE;
-  width = 1;
+export class Ball extends Bar {
   enNew = false;
   enOld = false;
   vdel = false;
@@ -156,18 +200,8 @@ export class Ball {
     this.c = 0; this.r = IDLE; this.width = 1; this.enNew = false; this.enOld = false; this.vdel = false;
   }
 
-  pixel(): number {
-    const r = this.r;
-    return (this.vdel ? this.enOld : this.enNew) && r >= 0 && r < this.width ? 1 : 0;
-  }
-
-  motion(): void {
-    if (this.r < IDLE) this.r++;
-    let c = this.c + 1;
-    if (c === 160) c = 0;
-    this.c = c;
-    if (c === 0) this.r = -4;
-  }
+  protected get visible(): boolean { return this.vdel ? this.enOld : this.enNew; }
+  protected startsAt(c: number): boolean { return c === 0; }
 
   saveState(w: StateWriter): void {
     w.u8(this.c); w.i32(this.r); w.u8(this.width); w.bool(this.enNew); w.bool(this.enOld); w.bool(this.vdel);

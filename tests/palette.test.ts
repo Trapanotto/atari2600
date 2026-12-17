@@ -26,9 +26,19 @@ describe('palette', () => {
     expect(getPalette('PAL')).not.toBe(getPalette('NTSC'));
   });
 
-  it.each(['PAL'] as Region[])('%s: luma 0 is black for every hue', (region) => {
-    const p = getPalette(region);
-    for (let hue = 0; hue < 16; hue++) expect(p[idx(hue, 0)]).toBe(0);
+  it('PAL hues at mid luma match their names', () => {
+    const p = getPalette('PAL');
+    const order = (hue: number) => {
+      const { r, g, b } = rgb(p[idx(hue, 3)]);
+      return [['r', r], ['g', g], ['b', b]].sort((x, y) => Number(y[1]) - Number(x[1])).map((x) => x[0]).join('');
+    };
+    expect(order(2)).toBe('rgb'); // gold
+    expect(order(4)).toBe('rgb'); // orange
+    expect(order(5)[0]).toBe('g'); // green
+    expect(order(6)[0]).toBe('r'); // red
+    expect(order(9)).toBe('bgr'); // cyan-blue
+    expect(order(0xb)).toBe('bgr'); // blue
+    expect(order(0xd)[0]).toBe('b'); // blue
   });
 
   it('NTSC hue 0 is grey, brightest at luma 7', () => {

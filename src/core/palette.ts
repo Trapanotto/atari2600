@@ -3,10 +3,6 @@ import type { Region } from './types';
 /**
  * TIA colour palettes. Index = (hue << 3) | luma, where hue is 0..15 and luma 0..7
  * (the colour register value is hue << 4 | luma << 1, so index = colour register >> 1).
- *
- * NTSC is a table. PAL is generated: luma level Y = (luma / 7) ^ 0.7 (0 for luma 0), and the chroma
- * of each hue is a YIQ vector at a fixed angle. Channels are clamped to [0, 1]. Angles are
- * approximations of the commonly seen TIA hue wheel, not measured values.
  * SECAM has 8 colours that depend only on the luma bits.
  */
 
@@ -30,66 +26,38 @@ const NTSC_COLOURS: readonly number[] = [
   0x482c00, 0x694d14, 0x866a26, 0xa28638, 0xbb9f47, 0xd2b656, 0xe8cc63, 0xfce070,
 ];
 
-/** YIQ angle in degrees per PAL hue; hues 0, 1, E, F are grey. */
-const PAL_ANGLE: readonly (number | null)[] = [
-  null, null, 330, 285, 15, 230, 40, 175, 75, 145, 105, 125, 88, 135, null, null,
+/** Commonly used PAL TIA palette, one row per hue, luma ascending. Hues 0, 1, E and F are grey. */
+const PAL_COLOURS: readonly number[] = [
+  0x000000, 0x2b2b2b, 0x525252, 0x767676, 0x979797, 0xb6b6b6, 0xd2d2d2, 0xececec,
+  0x000000, 0x2b2b2b, 0x525252, 0x767676, 0x979797, 0xb6b6b6, 0xd2d2d2, 0xececec,
+  0x805800, 0x96711a, 0xab8732, 0xbe9c48, 0xcfaf5c, 0xdfc06f, 0xeed180, 0xfce090,
+  0x445c00, 0x5e791a, 0x769332, 0x8cac48, 0xa0c25c, 0xb3d76f, 0xc4ea80, 0xd4fc90,
+  0x703400, 0x89511a, 0xa06b32, 0xb68448, 0xc99a5c, 0xdcaf6f, 0xecc280, 0xfcd490,
+  0x006414, 0x1a8035, 0x329852, 0x48b06e, 0x5cc587, 0x6fd99e, 0x80ebb4, 0x90fcc8,
+  0x700014, 0x891a35, 0xa03252, 0xb6486e, 0xc95c87, 0xdc6f9e, 0xec80b4, 0xfc90c8,
+  0x005c5c, 0x1a7676, 0x328e8e, 0x48a4a4, 0x5cb8b8, 0x6fcbcb, 0x80dcdc, 0x90ecec,
+  0x70005c, 0x841a74, 0x963289, 0xa8489e, 0xb75cb0, 0xc66fc1, 0xd380d1, 0xe090e0,
+  0x003c70, 0x195a89, 0x2f75a0, 0x448eb6, 0x57a5c9, 0x68badc, 0x79ceec, 0x88e0fc,
+  0x580070, 0x6e1a89, 0x8332a0, 0x9648b6, 0xa75cc9, 0xb76fdc, 0xc680ec, 0xd490fc,
+  0x002070, 0x193f89, 0x2f5aa0, 0x4474b6, 0x578bc9, 0x68a1dc, 0x79b5ec, 0x88c8fc,
+  0x340080, 0x4a1a96, 0x5f32ab, 0x7248be, 0x835ccf, 0x936fdf, 0xa280ee, 0xb090fc,
+  0x000088, 0x1a1a9d, 0x3232b0, 0x4848c2, 0x5c5cd2, 0x6f6fe1, 0x8080ef, 0x9090fc,
+  0x000000, 0x2b2b2b, 0x525252, 0x767676, 0x979797, 0xb6b6b6, 0xd2d2d2, 0xececec,
+  0x000000, 0x2b2b2b, 0x525252, 0x767676, 0x979797, 0xb6b6b6, 0xd2d2d2, 0xececec,
 ];
-
-/** Chroma amplitude in YIQ units. */
-const CHROMA = 0.35;
 
 /** SECAM colours by luma (index = luma). */
 const SECAM_COLOURS: readonly number[] = [
   0x000000, 0x2121ff, 0xf03c79, 0xff50ff, 0x7fff00, 0x7fffff, 0xffff3f, 0xffffff,
 ];
 
-const cache = new Map<Region, Uint32Array>();
+const PALETTES: Record<Region, Uint32Array> = {
+  NTSC: Uint32Array.from(NTSC_COLOURS),
+  PAL: Uint32Array.from(PAL_COLOURS),
+  SECAM: Uint32Array.from({ length: 128 }, (_, i) => SECAM_COLOURS[i & 7]),
+};
 
-const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
-
-function yiqColour(angle: number | null, y: number): number {
-  let r = y;
-  let g = y;
-  let b = y;
-  if (angle !== null && y > 0) {
-    const th = (angle * Math.PI) / 180;
-    const i = CHROMA * Math.cos(th);
-    const q = CHROMA * Math.sin(th);
-    r = y + 0.956 * i + 0.621 * q;
-    g = y - 0.272 * i - 0.647 * q;
-    b = y - 1.106 * i + 1.703 * q;
-  }
-  const to8 = (v: number): number => Math.round(clamp01(v) * 255);
-  return (to8(r) << 16) | (to8(g) << 8) | to8(b);
-}
-
-function build(region: Region): Uint32Array {
-  const out = new Uint32Array(128);
-  for (let hue = 0; hue < 16; hue++) {
-    for (let luma = 0; luma < 8; luma++) {
-      const index = (hue << 3) | luma;
-      if (region === 'SECAM') {
-        out[index] = SECAM_COLOURS[luma];
-        continue;
-      }
-      if (region === 'NTSC') {
-        out[index] = NTSC_COLOURS[index];
-        continue;
-      }
-      const y = luma === 0 ? 0 : Math.pow(luma / 7, 0.7);
-      const angle = PAL_ANGLE[hue];
-      out[index] = yiqColour(angle, y) >>> 0;
-    }
-  }
-  return out;
-}
-
-/** 128 entries, 0xRRGGBB, index = (hue << 3) | luma. Arrays are cached; do not modify them. */
+/** 128 entries, 0xRRGGBB, index = (hue << 3) | luma. The arrays are shared; do not modify them. */
 export function getPalette(region: Region): Uint32Array {
-  let p = cache.get(region);
-  if (!p) {
-    p = build(region);
-    cache.set(region, p);
-  }
-  return p;
+  return PALETTES[region];
 }

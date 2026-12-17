@@ -251,7 +251,8 @@ describe('TIA HMOVE', () => {
 
   it('HMCLR timing during HMOVE: comparator sees the new value 2 clocks after the write', () => {
     // HMP0 = +7 -> 15 pulses at hpos 16, 20, ..., 72 (counter 0..14). HMCLR makes the comparator
-    // stop at counter 8 (hpos 48) if it arrives in time; otherwise the object keeps all 15 pulses.
+    // stop at counter 8 (hpos 48) if it arrives in time. Otherwise it never matches: the object gets
+    // all 15 pulses and 17 more in the next HBLANK.
     for (let c = 4; c <= 22; c++) {
       const t = make();
       t.write(COLUP0, C0); t.write(GRP0, 0x80);
@@ -261,7 +262,7 @@ describe('TIA HMOVE', () => {
       wr(t, 3, HMOVE, 0);
       wr(t, c, HMCLR, 0);
       finishLine(t);
-      const expected = 3 * c + 2 <= 48 ? 57 : 50;
+      const expected = 3 * c + 2 <= 48 ? 57 : 57 - 7 - 17;
       expect(firstOf(finishLine(t), C0)).toBe(expected);
     }
   });
@@ -276,6 +277,93 @@ describe('TIA HMOVE', () => {
     wr(t, 10, HMP0, 0x70); // applied at hpos 32 (counter 4): now stops at 15 -> 15 pulses
     finishLine(t);
     expect(firstOf(finishLine(t), C0)).toBe(50);
+  });
+
+  it('strobes in the last 3 clocks of the extended HBLANK land one pixel later', () => {
+    for (const [c, player, missile] of [[22, 11, 10], [23, 11, 10], [24, 11, 10], [25, 12, 11]]) {
+      const t = make();
+      t.write(COLUP0, C0); t.write(GRP0, 0x80); t.write(COLUP1, C1); t.write(ENAM1, 2);
+      finishLine(t);
+      wr(t, 3, HMOVE, 0);
+      wr(t, c, RESP0, 0);
+      t.write(RESM1, 0);
+      finishLine(t);
+      const l = finishLine(t);
+      expect(firstOf(l, C0), `player, cycle ${c}`).toBe(player);
+      expect(firstOf(l, C1), `missile, cycle ${c}`).toBe(missile);
+    }
+  });
+
+  describe('star field (HMxx changed after the counter has passed the new value)', () => {
+    /** Missile 0 at pixel 56 with 15 regular pulses, then endless pulses. Returns the TIA at a line start. */
+    function stars(nusiz: number): Tia {
+      const t = make();
+      t.write(COLUP0, C0); t.write(ENAM0, 2); t.write(NUSIZ0, nusiz);
+      wr(t, 40, RESM0, 0);
+      t.write(HMM0, 0x70);
+      finishLine(t);
+      wr(t, 3, HMOVE, 0);
+      wr(t, 20, HMM0, 0x90);
+      finishLine(t);
+      return t;
+    }
+    /** Lit pixels by phase (start pixel & 3) and width, relative to the regular start. */
+    const pattern = (phase: number, width: number): number[] => {
+      if (phase === 2) return [];
+      if (phase === 3) return width < 4 ? [-1, 0] : [0, 1, 2];
+      const n = Math.min(width, phase === 0 ? 2 : 1);
+      return [0, 1].slice(0, n);
+    };
+
+    it.each([[0x00, 1], [0x10, 2], [0x20, 4], [0x30, 8]])('NUSIZ $%i: moves 17 pixels per line with a four line pattern', (nusiz, width) => {
+      const t = stars(nusiz);
+      for (let n = 1; n <= 60; n++) {
+        const start = mod160(56 - 7 - 17 * n);
+        const l = finishLine(t);
+        if (start < 8 || start > 150) continue; // line edges cut the bar
+        const lit = Array.from(l).flatMap((v, x) => (v === C0 ? [x] : []));
+        expect(lit, `line ${n}, start ${start}`).toEqual(pattern(start & 3, width).map((d) => start + d));
+      }
+    });
+
+    it('keeps running across HMCLR and stops when HMxx is $80 or HMOVE is strobed again', () => {
+      for (const stop of ['hm80', 'hmove']) {
+        const t = stars(0);
+        t.write(HMCLR, 0);
+        const before = t.debug().missiles[0].pos;
+        finishLine(t);
+        expect(mod160(before - t.debug().missiles[0].pos)).toBe(17);
+        if (stop === 'hm80') { wr(t, 30, HMM0, 0x80); finishLine(t); }
+        else { wr(t, 3, HMOVE, 0); finishLine(t); }
+        const rest = firstOf(finishLine(t), C0);
+        expect(firstOf(finishLine(t), C0), stop).toBe(rest);
+        expect(t.debug().hmoveActive, stop).toBe(false);
+      }
+    });
+
+    it('also disturbs the ball, but leaves other objects alone', () => {
+      const t = make();
+      t.write(COLUPF, CPF); t.write(ENABL, 2); t.write(COLUP0, C0); t.write(GRP0, 0x80);
+      wr(t, 30, RESBL, 0);
+      wr(t, 45, RESP0, 0);
+      t.write(HMBL, 0x70);
+      finishLine(t);
+      wr(t, 3, HMOVE, 0);
+      wr(t, 20, HMBL, 0x90);
+      finishLine(t);
+      const ball = Array.from({ length: 8 }, () => countOf(finishLine(t), CPF));
+      expect([...ball].sort()).toEqual([0, 0, 1, 1, 1, 1, 2, 2]);
+      expect(firstOf(finishLine(t), C0)).toBe(3 * 45 - 68 + 5);
+    });
+
+    it('survives a savestate', () => {
+      const a = stars(0);
+      const w = new StateWriter();
+      a.saveState(w);
+      const b = make();
+      b.loadState(new StateReader(w.finish()));
+      for (let n = 0; n < 20; n++) expect(finishLine(b)).toEqual(finishLine(a));
+    });
   });
 
   it('RESP0 in HBLANK on a HMOVE line: counting starts after the comb', () => {
