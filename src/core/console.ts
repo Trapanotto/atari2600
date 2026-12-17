@@ -8,7 +8,7 @@ import {
 } from './types';
 
 const STATE_MAGIC = 0x41323653; // "A26S"
-const STATE_VERSION = 1;
+const STATE_VERSION = 2;
 
 export interface ConsoleOptions {
   /** Omit for auto-detection. */

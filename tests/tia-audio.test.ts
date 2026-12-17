@@ -67,7 +67,7 @@ describe('TIA audio', () => {
   it('mixes both channels non-linearly', () => {
     expect(MIX_TABLE[0]).toBe(0);
     expect(MIX_TABLE[30]).toBeCloseTo(1, 6);
-    expect(MIX_TABLE[15]).toBeGreaterThan(0.5);
+    expect(MIX_TABLE[15]).toBeCloseTo(2 / 3, 6); // one channel wide open: s / (s + 30), normalised
     for (let i = 1; i <= 30; i++) expect(MIX_TABLE[i]).toBeGreaterThan(MIX_TABLE[i - 1]);
     const t = new Tia(createInputState());
     t.write(AUDC0, 0); t.write(AUDC1, 0); t.write(AUDV0, 15); t.write(AUDV1, 15);
@@ -76,6 +76,36 @@ describe('TIA audio', () => {
     const n = t.audio.drain(out);
     expect(n).toBe(8);
     expect(out[7]).toBeCloseTo(1, 6);
+  });
+
+  /** Conducting (1) / off (0) per audio clock with AUDF = 0. */
+  const bits = (audc: number, lines: number): number[] => Array.from(samples(audc, 0, lines), (v): number => (v > 0 ? 1 : 0));
+
+  it.each([[0x1, 3, 4], [0x8, 5, 9], [0x9, 3, 5]])('AUDC %i follows the LFSR recurrence s[n] = s[n-%i] ^ s[n-%i]', (audc, a, b) => {
+    const s = bits(audc, 800);
+    for (let i = 600; i < s.length; i++) expect(s[i]).toBe(s[i - a] ^ s[i - b]);
+  });
+
+  it('div31 modes: AUDC 6 and 14 toggle, AUDC 10 follows the noise tap (18 of 31 conducting)', () => {
+    const count = (audc: number, n: number) => bits(audc, 400).slice(300, 300 + n).reduce((a, b) => a + b, 0);
+    expect(count(0x6, 31)).toBe(13);
+    expect(count(0xa, 31)).toBe(18);
+    expect(count(0xe, 93)).toBe(44);
+  });
+
+  it('AUDC 0 parks the shared pulse register at the conducting level after any mode', () => {
+    for (const from of [0x1, 0x4, 0x8, 0xc, 0xf]) {
+      const t = new Tia(createInputState());
+      t.write(AUDC0, from); t.write(AUDV0, 15);
+      for (let i = 0; i < 37 * 228; i++) t.clock();
+      t.write(AUDC0, 0);
+      for (let i = 0; i < 3 * 228; i++) t.clock(); // 6 audio clocks
+      t.audio.drain(new Float32Array(1000));
+      for (let i = 0; i < 20 * 228; i++) t.clock();
+      const out = new Float32Array(40);
+      expect(t.audio.drain(out)).toBe(40);
+      expect(out.every((v) => v === MIX_TABLE[15]), `from AUDC ${from}`).toBe(true);
+    }
   });
 
   it('AudioOutput ring buffer drops the oldest samples and drains in order', () => {

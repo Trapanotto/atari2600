@@ -52,7 +52,12 @@ export class CommavidCart extends BaseCart {
   read(addr: number, openBus: number): number {
     const a = addr & 0xfff;
     if (a < 0x400) return this.ram[a];
-    if (a < 0x800) return openBus;
+    if (a < 0x800) {
+      // No R/W line: the board takes a load of the write port for a store and latches the undriven
+      // bus (last byte driven, here the operand high byte) into the cell.
+      this.ram[a - 0x400] = openBus;
+      return openBus;
+    }
     return this.rom[a - 0x800];
   }
   peek(addr: number): number {
@@ -75,6 +80,13 @@ export class CommavidCart extends BaseCart {
  * behind it. Reading the write port puts the open bus value into the RAM, as on hardware.
  */
 export class BankedCart extends BaseCart {
+  /**
+   * FA only, off by default. US 4,485,457 describes a decoder that switches only when data bus bit D0 is
+   * 1 (a write carries the CPU value, a read the byte the outgoing bank drives at the hotspot). Whether
+   * the board really gates is untested on hardware, and a gate could strand a game whose hotspot
+   * bytes or stored values happen to have D0=0, so the default switches on any access like other emulators.
+   */
+  static gateFaOnD0 = false;
   readonly bankCount: number;
   private bank = 0;
   private readonly ram: Uint8Array;
@@ -94,12 +106,14 @@ export class BankedCart extends BaseCart {
     this.bank = this.bankCount - 1;
     this.ram.fill(0);
   }
-  private hot(a: number): void {
-    if (a >= this.hotspot && a < this.hotspot + this.bankCount) this.bank = a - this.hotspot;
+  private hot(a: number, data: number): void {
+    if (a < this.hotspot || a >= this.hotspot + this.bankCount) return;
+    if (BankedCart.gateFaOnD0 && this.type === 'FA' && !(data & 1)) return;
+    this.bank = a - this.hotspot;
   }
   read(addr: number, openBus: number): number {
     const a = addr & 0xfff;
-    this.hot(a);
+    this.hot(a, this.rom[this.bank * 4096 + a]);
     if (a < this.ramSize) {
       this.ram[a] = openBus;
       return openBus;
@@ -115,7 +129,7 @@ export class BankedCart extends BaseCart {
   }
   write(addr: number, value: number): void {
     const a = addr & 0xfff;
-    this.hot(a);
+    this.hot(a, value);
     if (a < this.ramSize) this.ram[a] = value;
   }
   saveState(w: StateWriter): void {
@@ -228,6 +242,9 @@ export class E7Cart extends BaseCart {
   read(addr: number, openBus: number): number {
     const a = addr & 0xfff;
     this.hot(a);
+    // Both RAMs take a load of a write port for a store and latch the undriven bus (the residue).
+    if (a < 0x400 && this.bank === 7) this.ram[a] = openBus;
+    else if (a >= 0x800 && a < 0x900) this.ram[0x400 + this.ramBank * 256 + (a - 0x800)] = openBus;
     return this.lookup(a, openBus);
   }
   peek(addr: number): number {
@@ -268,51 +285,91 @@ export class E7Cart extends BaseCart {
 
 /**
  * Tigervision 3F / 3E. 2K ROM bank at $1000-$17FF, last ROM bank fixed at $1800-$1FFF.
- * A write to $3F (3F hardware: anywhere in $00-$3F) selects the ROM bank. 3E additionally has up to 32K RAM
- * in 1K banks: a write to $3E selects a RAM bank (read port $1000-$13FF, write port $1400-$17FF).
+ *
+ * 3F hardware has a data latch that is armed by an access with A6 and A7 low (TIA space below
+ * $40, including its mirrors) and clocks the data bus on the next bus cycle in which A12 is high.
+ * After a store this is the stored value: the bank number (modulo the bank count). By default this
+ * model arms on stores only. A load below $40 also arms the real latch (it captures the undriven bus
+ * residue, e.g. $3F), but games that read TIA registers through unmirrored addresses (INPT4 at $0C,
+ * collision registers at $00-$0D) would then page randomly. Hardware-tested games avoid that,
+ * emulator-only homebrew may not (the 3E homebrew does it all the time), so loads are ignored unless
+ * `TigervisionCart.armOnRead` is set. The bank switches before the cycle that clocks it is served.
+ *
+ * 3E (homebrew flash cartridges) additionally has 32 RAM banks of 1K: a write to $3E selects a RAM
+ * bank (read port $1000-$13FF, write port $1400-$17FF), a write to $3F a ROM bank again. Only
+ * exactly $3E and $3F select. Loading from the RAM write port destroys the cell (bus residue latch).
  */
 export class TigervisionCart extends BaseCart {
+  /** Hardware accurate but unforgiving: a load with A6 and A7 low (3F only) arms the latch as well. */
+  static armOnRead = false;
   readonly bankCount: number;
   private bank = 0;
   private ramBank = 0;
   private ramSelected = false;
+  /** 3F: the previous bus cycle was a store below $40; pendingValue is on the data bus. */
+  private armed = false;
+  private pendingValue = 0;
   private readonly ram: Uint8Array;
   constructor(readonly type: '3F' | '3E', private readonly rom: Uint8Array) {
     super();
     this.bankCount = rom.length / 2048;
     this.ram = new Uint8Array(type === '3E' ? 32768 : 0);
   }
-  get currentBank(): number { return this.bank; }
+  /** Includes a switch that the latch has not clocked yet. */
+  get currentBank(): number { return this.armed ? this.pendingValue % this.bankCount : this.bank; }
   reset(): void {
     this.bank = 0;
     this.ramBank = 0;
     this.ramSelected = false;
+    this.armed = false;
+    this.pendingValue = 0;
     this.ram.fill(0);
   }
+  private clock(): void {
+    if (!this.armed) return;
+    this.armed = false;
+    this.bank = this.pendingValue % this.bankCount;
+    this.ramSelected = false;
+  }
   read(addr: number, openBus: number): number {
+    this.clock();
     const a = addr & 0xfff;
     if (a < 0x800) {
-      if (this.ramSelected) return a < 0x400 ? this.ram[this.ramBank * 1024 + a] : openBus;
+      if (this.ramSelected) {
+        if (a < 0x400) return this.ram[this.ramBank * 1024 + a];
+        this.ram[this.ramBank * 1024 + a - 0x400] = openBus;
+        return openBus;
+      }
       return this.rom[this.bank * 2048 + a];
     }
     return this.rom[(this.bankCount - 1) * 2048 + (a - 0x800)];
   }
   peek(addr: number): number {
     const a = addr & 0xfff;
-    if (a < 0x800 && this.ramSelected) return this.ram[this.ramBank * 1024 + (a & 0x3ff)];
-    return this.read(addr, 0);
+    if (a < 0x800) {
+      if (this.ramSelected) return this.ram[this.ramBank * 1024 + (a & 0x3ff)];
+      return this.rom[this.bank * 2048 + a];
+    }
+    return this.rom[(this.bankCount - 1) * 2048 + (a - 0x800)];
   }
   write(addr: number, value: number): void {
+    this.clock();
     const a = addr & 0xfff;
     if (this.ramSelected && a >= 0x400 && a < 0x800) this.ram[this.ramBank * 1024 + a - 0x400] = value;
   }
   snoop(addr: number, value: number, isWrite: boolean): void {
-    if (!isWrite) return;
+    this.armed = false;
+    if (!isWrite && !(TigervisionCart.armOnRead && this.type === '3F')) return;
     const a = addr & 0x1fff;
-    if (this.type === '3E' && a === 0x3e) {
+    if (this.type === '3F') {
+      if ((a & 0xc0) === 0) {
+        this.armed = true;
+        this.pendingValue = value;
+      }
+    } else if (a === 0x3e) {
       this.ramBank = value & 0x1f;
       this.ramSelected = true;
-    } else if (a === 0x3f || (this.type === '3F' && a < 0x3f)) {
+    } else if (a === 0x3f) {
       this.bank = value % this.bankCount;
       this.ramSelected = false;
     }
@@ -321,12 +378,16 @@ export class TigervisionCart extends BaseCart {
     w.i32(this.bank);
     w.u8(this.ramBank);
     w.bool(this.ramSelected);
+    w.bool(this.armed);
+    w.u8(this.pendingValue);
     w.bytes(this.ram);
   }
   loadState(r: StateReader): void {
     this.bank = r.i32() % this.bankCount;
     this.ramBank = r.u8() & 0x1f;
     this.ramSelected = r.bool();
+    this.armed = r.bool();
+    this.pendingValue = r.u8();
     r.bytes(this.ram);
   }
 }

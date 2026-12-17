@@ -6,19 +6,23 @@ import {
   type InputState, type MapperType, type Region,
 } from '../core/types';
 import { AudioEngine } from './audio';
+import { loadBreakpoints, saveBreakpoints } from './breakpoint-store';
 import { DebuggerPanel, type StepKind } from './debugger';
 import { $, el } from './dom';
+import { FullscreenController } from './fullscreen';
 import { InputManager } from './input';
 import { ACTIONS, bindKey, cloneKeyMap, DEFAULT_KEYMAP, keyLabel, type Action } from './keymap';
 import { frameDurationMs, Pacer } from './pacing';
+import { resolveRegion, type RegionOrigin } from './region-hint';
 import { Renderer } from './renderer';
 import { RewindBuffer } from './rewind';
+import { RomLibrary, type RecentRom } from './rom-library';
 import { loadSettings, saveSettings, type Settings } from './settings';
+import { describeStateError, MAX_STATE_BYTES, sniffRomProblem, stateFileName } from './state-utils';
 import { fnv1aHex, SLOT_COUNT, StateStore, type StateRecord } from './storage';
 import { composeBeamView, frameToTexels, toTexelPalette } from './video-convert';
 
 const MAPPERS: MapperType[] = ['2K', '4K', 'CV', 'F8', 'F8SC', 'F6', 'F6SC', 'F4', 'F4SC', 'FA', 'FE', 'E0', 'E7', '3F', '3E', 'UA', 'DPC'];
-const MAX_ROM = 1024 * 1024;
 
 interface Detected { mapper: MapperType; region: Region }
 
@@ -32,6 +36,13 @@ export class App {
   private detected: Detected | null = null;
   private mapperOverride: MapperType | 'auto' = 'auto';
   private regionOverride: Region | 'auto' = 'auto';
+  private regionOrigin: RegionOrigin = 'erkannt';
+  private readonly library = new RomLibrary();
+  private recents: RecentRom[] = [];
+  private fs: FullscreenController | null = null;
+  private lastAudioError = '';
+  private rewindHint = false;
+  private rewindEmptyShown = false;
   private region: Region = 'NTSC';
   private texels = new Uint32Array(LINE_PIXELS * VIEWPORT.NTSC.height);
   private pal = toTexelPalette(new Uint32Array(128));
@@ -70,6 +81,7 @@ export class App {
     this.input.bindTouch($('touch'));
     this.bindUi();
     this.populateMapperSelect();
+    this.ensureDbg();
     this.syncSettingsUi();
     this.applySettings();
     const stage = $('stage');
@@ -80,10 +92,12 @@ export class App {
       : 'Darstellung: Canvas 2D (WebGL 2 nicht verfügbar; Lochmaske und Wölbung entfallen).';
     if (!this.audio.supported) this.toast('Dieser Browser unterstützt AudioWorklet nicht. Ton ist deaktiviert.');
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) void this.audio.suspend();
+      if (document.hidden) { this.flushSettings(); void this.audio.suspend(); }
       else { this.pacer.reset(); void this.audio.resume(); }
     });
+    window.addEventListener('pagehide', () => this.flushSettings());
     void this.refreshSlots();
+    void this.refreshRecents();
     requestAnimationFrame(this.tick);
   }
 
@@ -95,24 +109,31 @@ export class App {
     this.loadRom(bytes, file.name);
   }
 
-  private loadRom(bytes: Uint8Array, name: string, keepOverrides = false): boolean {
-    if (!keepOverrides) { this.mapperOverride = 'auto'; this.regionOverride = 'auto'; }
-    if (bytes.length === 0) { this.showError(`„${name}“ ist leer.`); return false; }
-    if (bytes.length > MAX_ROM) { this.showError(`„${name}“ ist mit ${(bytes.length / 1024).toFixed(0)} KB zu groß für ein Atari-2600-Modul.`); return false; }
-    if (bytes[0] === 0x50 && bytes[1] === 0x4b) { this.showError('ZIP-Archive werden nicht unterstützt. Bitte die ROM-Datei zuerst entpacken.'); return false; }
-    if (bytes[0] === 0x3c) { this.showError(`„${name}“ sieht nach einer Webseite aus, nicht nach einem ROM.`); return false; }
+  /**
+   * Starts a ROM. Overrides are applied only if the ROM starts; a failed attempt (bad file, forced mapper
+   * that does not work) leaves the running game and its settings untouched.
+   */
+  private loadRom(bytes: Uint8Array, name: string, o: { mapper?: MapperType | 'auto'; region?: Region | 'auto'; remember?: boolean } = {}): boolean {
+    const mapperOv = o.mapper ?? 'auto';
+    const regionOv = o.region ?? 'auto';
+    const problem = sniffRomProblem(bytes, name);
+    if (problem) { this.showError(problem); return false; }
+    let choice: { region: Region; origin: RegionOrigin };
     try {
       const mapperDetected = detectMapper(bytes);
-      const mapper = this.mapperOverride === 'auto' ? mapperDetected : this.mapperOverride;
+      const mapper = mapperOv === 'auto' ? mapperDetected : mapperOv;
       const regionDetected = detectRegion(bytes, mapper);
-      const region = this.regionOverride === 'auto' ? regionDetected : this.regionOverride;
-      const con = new Console(bytes, { mapper, region, input: this.inputState });
+      choice = resolveRegion(regionOv, name, regionDetected);
+      const con = new Console(bytes, { mapper, region: choice.region, input: this.inputState });
       this.detected = { mapper: mapperDetected, region: regionDetected };
       this.con = con;
       this.rom = bytes;
       this.romName = name;
       this.romKey = fnv1aHex(bytes);
-      this.region = region;
+      this.region = choice.region;
+      this.regionOrigin = choice.origin;
+      this.mapperOverride = mapperOv;
+      this.regionOverride = regionOv;
     } catch (e) {
       this.showError(`„${name}“ konnte nicht gestartet werden: ${e instanceof Error ? e.message : String(e)}`);
       return false;
@@ -127,13 +148,16 @@ export class App {
     this.rewind.clear();
     this.pacer.reset();
     this.framesRun = 0;
-    this.dbg?.setConsole(con);
+    const dbg = this.ensureDbg();
+    dbg.setConsole(con);
+    dbg.setBreakpoints(loadBreakpoints(this.romKey));
     this.setPaused(false);
     $('overlay').hidden = true;
     for (const id of ['btnPause', 'btnRewind', 'btnExport', 'btnImport']) $<HTMLButtonElement>(id).disabled = false;
     this.updateRomInfo();
     void this.refreshSlots();
     this.gesture();
+    if (o.remember !== false) void this.remember();
     $<HTMLCanvasElement>('screen').focus({ preventScroll: true });
     return true;
   }
@@ -143,14 +167,17 @@ export class App {
       const res = await fetch(new URL('demo.a26', document.baseURI));
       const type = res.headers.get('content-type') ?? '';
       if (!res.ok || type.includes('text/html')) throw new Error('Datei nicht gefunden');
-      this.loadRom(new Uint8Array(await res.arrayBuffer()), 'Demo (demo.a26)');
+      this.loadRom(new Uint8Array(await res.arrayBuffer()), 'Demo (demo.a26)', { remember: false });
     } catch (e) {
       this.showError('Die Demo konnte nicht geladen werden: ' + (e instanceof Error ? e.message : String(e)));
     }
   }
 
-  private reloadWithOverrides(): void {
-    if (this.rom && !this.loadRom(this.rom, this.romName, true)) this.updateRomInfo();
+  private reloadWithOverrides(mapper: MapperType | 'auto', region: Region | 'auto'): void {
+    if (!this.rom) return;
+    const demo = this.romName.startsWith('Demo (');
+    // On failure the old overrides stay and the selects snap back.
+    if (!this.loadRom(this.rom, this.romName, { mapper, region, remember: !demo })) this.updateRomInfo();
   }
 
   private updateRomInfo(): void {
@@ -159,7 +186,7 @@ export class App {
     $('romName').textContent = this.romName;
     const m = this.con.cart.type;
     const mapperNote = this.mapperOverride === 'auto' ? 'erkannt' : 'manuell';
-    const regionNote = this.regionOverride === 'auto' ? 'erkannt' : 'manuell';
+    const regionNote = this.regionOrigin;
     const kb = this.rom.length / 1024;
     const banks = this.con.cart.bankCount;
     $('romMeta').textContent = `${Number.isInteger(kb) ? kb : kb.toFixed(1)} KB · Mapper ${m} (${mapperNote}) · ${this.region} (${regionNote}) · ${banks} ${banks === 1 ? 'Bank' : 'Banks'}`;
@@ -169,7 +196,8 @@ export class App {
     ms.value = this.mapperOverride;
     const rs = $<HTMLSelectElement>('regionSelect');
     rs.disabled = false;
-    rs.options[0].textContent = `Automatisch (erkannt: ${d.region})`;
+    const auto = resolveRegion('auto', this.romName, d.region);
+    rs.options[0].textContent = `Automatisch (${auto.origin === 'erkannt' ? 'erkannt' : 'laut Dateiname'}: ${auto.region})`;
     rs.value = this.regionOverride;
     document.title = `${this.romName} – Atari 2600 Emulator`;
   }
@@ -190,6 +218,11 @@ export class App {
     this.input.apply(this.inputState, dt);
     const frameMs = frameDurationMs(this.region, con.frame.lines);
 
+    if (this.input.rewinding && !this.settings.rewind && !this.rewindHint) {
+      this.rewindHint = true;
+      this.toast('Zurückspulen ist in den Einstellungen ausgeschaltet.');
+    }
+    if (!this.input.rewinding) { this.rewindHint = false; this.rewindEmptyShown = false; }
     if (this.input.rewinding && this.settings.rewind) {
       this.wasRewinding = true;
       this.stepRewind(now, frameMs);
@@ -241,7 +274,10 @@ export class App {
     if (n === 0) return;
     let state: Uint8Array | null = null;
     for (let i = 0; i < n; i++) state = this.rewind.pop() ?? state;
-    if (!state) { this.toast('Rückspul-Puffer ist leer.'); return; }
+    if (!state) {
+      if (!this.rewindEmptyShown) { this.rewindEmptyShown = true; this.toast('Rückspul-Puffer ist leer.'); }
+      return;
+    }
     try {
       con.loadState(state);
       con.runFrame();
@@ -321,6 +357,7 @@ export class App {
         isPaused: () => this.paused,
         setPaused: (p) => this.setPaused(p),
         step: (k) => this.step(k),
+        breakpointsChanged: (addrs) => { saveBreakpoints(this.romKey, addrs); },
       });
       this.dbg.setPausedLabel(this.paused);
       this.dbg.setConsole(this.con);
@@ -353,7 +390,9 @@ export class App {
     if (this.audio.supported && (!this.audio.started || !this.audio.running)) {
       void this.audio.start().then(() => {
         this.audio.setVolume(this.settings.volume, this.settings.muted);
-        if (this.audio.error) this.toast(this.audio.error);
+        const err = this.audio.error;
+        if (err && err !== this.lastAudioError) this.toast(err);
+        this.lastAudioError = err ?? '';
       });
     }
   }
@@ -379,7 +418,7 @@ export class App {
       this.applyState(rec.data);
       this.toast(slot === 0 ? 'Schnellspeicherstand geladen.' : `Slot ${slot} geladen.`);
     } catch (e) {
-      this.showError('Laden fehlgeschlagen: ' + (e instanceof Error ? e.message : String(e)));
+      this.showError('Laden fehlgeschlagen: ' + describeStateError(e));
     }
   }
 
@@ -413,7 +452,9 @@ export class App {
       const del = el('button', { type: 'button', class: 'btn small', disabled: !rec, 'aria-label': `${name} löschen` }, 'Löschen');
       save.addEventListener('click', () => void this.saveSlot(slot));
       load.addEventListener('click', () => void this.loadSlot(slot));
-      del.addEventListener('click', () => { void this.store.remove(this.romKey, slot).then(() => this.refreshSlots()); });
+      del.addEventListener('click', () => {
+        void this.store.remove(this.romKey, slot).then(() => this.refreshSlots(), (e: unknown) => this.showError(e instanceof Error ? e.message : 'Löschen fehlgeschlagen.'));
+      });
       list.append(el('li', { class: 'slot-row' }, thumb,
         el('div', { class: 'slot-info' }, el('strong', null, name),
           el('span', { class: 'muted' }, rec ? new Date(rec.time).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'medium' }) : 'leer')),
@@ -425,27 +466,33 @@ export class App {
     if (!this.con) return;
     const blob = new Blob([this.con.saveState() as BlobPart], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
-    const a = el('a', { href: url, download: `${this.romName.replace(/\.[^.]+$/, '') || 'atari2600'}.a26state` });
+    const a = el('a', { href: url, download: stateFileName(this.romName) });
     document.body.append(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
 
   private async importState(file: File): Promise<void> {
     if (!this.con) { this.showError('Bitte zuerst das passende ROM laden, dann den Spielstand importieren.'); return; }
+    if (file.size > MAX_STATE_BYTES) { this.showError('Die Datei ist zu groß für einen Spielstand.'); return; }
     try {
       this.applyState(new Uint8Array(await file.arrayBuffer()));
+      this.clearError();
       this.toast('Spielstand importiert.');
     } catch (e) {
-      this.showError('Spielstand konnte nicht importiert werden: ' + (e instanceof Error ? e.message : String(e)));
+      this.showError('Spielstand konnte nicht importiert werden: ' + describeStateError(e));
     }
   }
 
   // --- Settings ------------------------------------------------------------------
   private persist(): void {
     window.clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => saveSettings(this.settings), 200);
+    this.saveTimer = window.setTimeout(() => { this.saveTimer = 0; saveSettings(this.settings); }, 200);
+  }
+
+  private flushSettings(): void {
+    if (this.saveTimer) { window.clearTimeout(this.saveTimer); this.saveTimer = 0; saveSettings(this.settings); }
   }
 
   private afterSettingsChange(): void {
@@ -501,7 +548,10 @@ export class App {
   private bindSettingsDialog(): void {
     const dlg = $<HTMLDialogElement>('settings');
     $('btnSettings').addEventListener('click', () => { this.syncSettingsUi(); dlg.showModal(); });
-    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    // Close only if press and release both happened on the backdrop (dragging a slider out of the dialog must not close it).
+    let downOnBackdrop = false;
+    dlg.addEventListener('pointerdown', (e) => { downOnBackdrop = e.target === dlg; });
+    dlg.addEventListener('click', (e) => { if (e.target === dlg && downOnBackdrop) dlg.close(); downOnBackdrop = false; });
     dlg.addEventListener('close', () => { this.input.capture = null; $('btnSettings').focus(); });
     dlg.addEventListener('input', (e) => {
       const t = e.target as HTMLInputElement | HTMLSelectElement;
@@ -548,19 +598,17 @@ export class App {
     $('btnPause').addEventListener('click', () => { if (this.con) this.setPaused(!this.paused); });
     $('btnSound').addEventListener('click', () => { this.settings.muted = !this.settings.muted; this.gesture(); this.afterSettingsChange(); });
     $('btnDebug').addEventListener('click', () => this.toggleDebugger());
-    $('btnFull').addEventListener('click', () => this.toggleFullscreen());
+    $('btnFull').addEventListener('click', () => { void this.fs?.toggle().then((m) => { if (m) this.toast(m); }); });
     $('btnExport').addEventListener('click', () => this.exportState());
     const stateIn = $<HTMLInputElement>('stateInput');
     $('btnImport').addEventListener('click', () => stateIn.click());
     stateIn.addEventListener('change', () => { const f = stateIn.files?.[0]; stateIn.value = ''; if (f) void this.importState(f); });
 
     $<HTMLSelectElement>('mapperSelect').addEventListener('change', (e) => {
-      this.mapperOverride = (e.target as HTMLSelectElement).value as MapperType | 'auto';
-      this.reloadWithOverrides();
+      this.reloadWithOverrides((e.target as HTMLSelectElement).value as MapperType | 'auto', this.regionOverride);
     });
     $<HTMLSelectElement>('regionSelect').addEventListener('change', (e) => {
-      this.regionOverride = (e.target as HTMLSelectElement).value as Region | 'auto';
-      this.reloadWithOverrides();
+      this.reloadWithOverrides(this.mapperOverride, (e.target as HTMLSelectElement).value as Region | 'auto');
     });
 
     const toggle = (id: string, get: () => boolean, set: (v: boolean) => void): void => {
@@ -581,13 +629,19 @@ export class App {
     window.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; body.classList.remove('dragging'); } });
     window.addEventListener('dragover', (e) => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
     window.addEventListener('drop', (e) => {
+      if (!e.dataTransfer?.types.includes('Files')) return;
       e.preventDefault();
       depth = 0;
       body.classList.remove('dragging');
       const f = e.dataTransfer?.files?.[0];
       if (f) void this.loadFile(f);
     });
-    document.addEventListener('fullscreenchange', () => { $('btnFull').textContent = document.fullscreenElement ? 'Vollbild beenden' : 'Vollbild'; });
+    this.fs = new FullscreenController(document, $('screenArea'), () => {
+      $('btnFull').textContent = this.fs?.active ? 'Vollbild beenden' : 'Vollbild';
+      this.renderer.setAvailable($('stage').clientWidth, $('stage').clientHeight);
+      $<HTMLCanvasElement>('screen').focus({ preventScroll: true });
+    });
+    this.bindRecents();
   }
 
   /** Momentary control: held while pointer or Enter/Space is down. */
@@ -597,19 +651,66 @@ export class App {
       b.classList.toggle('active', v);
       if (b.hasAttribute('aria-pressed')) b.setAttribute('aria-pressed', String(v));
     };
-    b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); apply(true); this.gesture(); });
+    b.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      try { b.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+      apply(true);
+      this.gesture();
+    });
+    b.addEventListener('contextmenu', (e) => e.preventDefault());
     for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(t, () => apply(false));
     b.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); apply(true); } });
     b.addEventListener('keyup', (e) => { if (e.key === 'Enter' || e.key === ' ') apply(false); });
     b.addEventListener('blur', () => apply(false));
   }
 
-  private toggleFullscreen(): void {
-    const area = $('screenArea') as HTMLElement & { webkitRequestFullscreen?: () => void };
-    if (document.fullscreenElement) { void document.exitFullscreen(); return; }
-    if (area.requestFullscreen) area.requestFullscreen().catch(() => this.toast('Vollbild wurde vom Browser abgelehnt.'));
-    else if (area.webkitRequestFullscreen) area.webkitRequestFullscreen();
-    else this.toast('Vollbild wird von diesem Browser nicht unterstützt.');
+  // --- Recently played ----------------------------------------------------------
+  private async remember(): Promise<void> {
+    if (!this.rom || !this.con) return;
+    await this.library.remember({
+      key: this.romKey, name: this.romName, size: this.rom.length, bytes: this.rom,
+      mapper: this.mapperOverride, region: this.regionOverride, lastUsed: Date.now(),
+    });
+    await this.refreshRecents();
+  }
+
+  private async refreshRecents(): Promise<void> {
+    this.recents = await this.library.list();
+    this.renderRecents();
+  }
+
+  private playRecent(r: RecentRom): void {
+    this.loadRom(r.bytes, r.name, { mapper: r.mapper, region: r.region });
+  }
+
+  private renderRecents(): void {
+    const list = $('recentList');
+    list.textContent = '';
+    const usable = this.library.available;
+    $('recentNote').textContent = usable
+      ? 'Die Module bleiben nur in diesem Browser gespeichert (IndexedDB) und werden nicht hochgeladen.'
+      : 'In diesem Browser kann die Liste nicht gespeichert werden (zum Beispiel im privaten Modus). Spielen funktioniert trotzdem.';
+    $<HTMLButtonElement>('btnRecentClear').hidden = this.recents.length === 0;
+    for (const r of this.recents) {
+      const play = el('button', { type: 'button', class: 'recent-play', 'aria-label': `${r.name} laden` }, r.name);
+      play.addEventListener('click', () => this.playRecent(r));
+      const del = el('button', { type: 'button', class: 'btn small', 'aria-label': `${r.name} aus der Liste entfernen` }, 'Entfernen');
+      del.addEventListener('click', () => { void this.library.remove(r.key).then(() => this.refreshRecents()); });
+      const kb = r.size / 1024;
+      const meta = `${Number.isInteger(kb) ? kb : kb.toFixed(1)} KB${r.region !== 'auto' ? ` · ${r.region}` : ''}${r.mapper !== 'auto' ? ` · ${r.mapper}` : ''} · ${new Date(r.lastUsed).toLocaleDateString('de-DE')}`;
+      list.append(el('li', { class: 'recent-row' }, el('div', { class: 'recent-info' }, play, el('span', { class: 'muted' }, meta)), del));
+    }
+    const cont = $<HTMLButtonElement>('btnContinue');
+    const first = this.recents[0];
+    cont.hidden = !first || this.con !== null;
+    if (first) cont.textContent = `Weiterspielen: ${first.name}`;
+  }
+
+  private bindRecents(): void {
+    $('btnContinue').addEventListener('click', () => { const r = this.recents[0]; if (r) this.playRecent(r); });
+    $('btnRecentClear').addEventListener('click', () => {
+      void this.library.clear().then(() => this.refreshRecents());
+    });
   }
 
   private toast(msg: string): void {

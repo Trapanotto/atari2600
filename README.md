@@ -12,7 +12,7 @@ npm test         # alle Tests
 npm run demo     # demo/demo.asm nach public/demo.a26 assemblieren
 ```
 
-ROMs werden über „ROM laden“ oder per Drag & Drop geöffnet und bleiben im Browser. Ein kleines Demo-Spiel liegt bei.
+ROMs werden über „ROM laden“ oder per Drag & Drop geöffnet und bleiben im Browser. Die letzten zwölf Module und ihre Breakpoints merkt sich der Browser lokal. Ein kleines Demo-Spiel liegt bei.
 
 | Eingabe | Standardtaste |
 |---|---|
@@ -23,10 +23,21 @@ ROMs werden über „ROM laden“ oder per Drag & Drop geöffnet und bleiben im 
 | Zurückspulen | Rücktaste gedrückt halten |
 | Pause / Ton / Debugger | P / M / ^ |
 
-Alle Tasten lassen sich in den Einstellungen ändern. Paddles laufen über Maus, Tasten oder Gamepad.
+Alle Tasten lassen sich in den Einstellungen ändern. Paddles laufen gleichzeitig über Maus, Tasten und Gamepads. Welches Gerät welches Paddle steuert, ist einstellbar.
 
 **Cartridges:** 2K, 4K, CV, F8, F6, F4 (jeweils auch mit SuperChip), FA, FE, E0, E7, 3F, 3E, UA, DPC.
 **Nicht unterstützt:** Supercharger, DPC+, CDF und andere ARM-Cartridges.
-**TV-Norm:** NTSC und PAL werden an der Zeilenzahl erkannt. SECAM muss von Hand gewählt werden, weil es sich im Timing nicht von PAL unterscheidet.
+**TV-Norm:** NTSC und PAL werden an der Zeilenzahl erkannt. SECAM unterscheidet sich im Timing nicht von PAL. Es wird nur erkannt, wenn der Dateiname die Norm nennt, etwa „Spiel (SECAM).bin“, und lässt sich sonst von Hand wählen.
+
+## Externe Tests
+
+`node scripts/external-tests.mjs` prüft den Emulator gegen zwei freie Testsammlungen. Sie liegen nicht im Repository, sondern werden in `tests/external/` erwartet:
+
+- `sst`: [SingleStepTests/65x02](https://github.com/SingleStepTests/65x02), Buszugriffe und Register je Takt für alle Opcodes
+- `vcs`: [missingno-vcs-tests](https://github.com/ajoneil/missingno-vcs-tests), Test-ROMs für TIA, RIOT, Kollisionen und Cartridges
+
+Ein Filter grenzt die Auswahl ein, zum Beispiel `node scripts/external-tests.mjs vcs tia-timing`.
 
 Aufbau und Timing-Modell: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+Das TIA-Modell orientiert sich am Emulator [missingno](https://github.com/ajoneil/missingno) (MIT-Lizenz), siehe [Lizenzhinweis](public/THIRD_PARTY_NOTICES.txt).

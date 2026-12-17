@@ -110,6 +110,8 @@ export class Cpu6507 implements Stateful {
   private val = 0;
   private isJammed = false;
   private finished = false;
+  /** Address the current opcode was fetched from. */
+  private opPc = 0;
 
   constructor(private readonly bus: Bus) {
     this.reset();
@@ -128,6 +130,8 @@ export class Cpu6507 implements Stateful {
   get opcode(): number { return this.op === RESET_OP ? -1 : this.op; }
   /** Cycle index within the current instruction, 0 = next tick fetches the opcode (debugger). */
   get cycle(): number { return this.t; }
+  /** Address of the instruction in progress, or of the next one at an instruction boundary (debugger). */
+  get instructionAddress(): number { return this.t === 0 ? this.pc : this.opPc; }
 
   /** Starts the 7 cycle reset sequence; registers are cleared (power cycle semantics). */
   reset(): void {
@@ -138,6 +142,7 @@ export class Cpu6507 implements Stateful {
     this.flags = 0x34;
     this.op = RESET_OP;
     this.t = 0;
+    this.opPc = this.pc;
     this.ea = 0;
     this.tmp = 0;
     this.val = 0;
@@ -152,6 +157,7 @@ export class Cpu6507 implements Stateful {
     w.u8(this.sp);
     w.u8(this.flags);
     w.i32(this.pc);
+    w.i32(this.opPc);
     w.i32(this.op);
     w.u8(this.t);
     w.i32(this.ea);
@@ -168,6 +174,7 @@ export class Cpu6507 implements Stateful {
     this.sp = r.u8();
     this.flags = r.u8() | 0x30;
     this.pc = r.i32() & 0xffff;
+    this.opPc = r.i32() & 0xffff;
     const op = r.i32();
     if (op < 0 || op > RESET_OP) throw new Error('Savestate: bad CPU opcode');
     this.op = op;
@@ -190,6 +197,7 @@ export class Cpu6507 implements Stateful {
     const bus = this.bus;
 
     if (t === 0 && op !== RESET_OP) {
+      this.opPc = this.pc;
       this.op = bus.read(this.pc) & 0xff;
       this.pc = (this.pc + 1) & 0xffff;
       this.t = 1;

@@ -22,7 +22,7 @@
         <button type="button" class="btn" id="btnDebug" aria-pressed="false" aria-controls="debugger">Debugger</button>
         <button type="button" class="btn" id="btnSettings" aria-haspopup="dialog">Einstellungen</button>
       </div>
-      <input type="file" id="fileInput" accept=".a26,.bin,.rom" hidden>
+      <input type="file" id="fileInput" accept=".a26,.bin,.rom,.a2600" hidden>
       <input type="file" id="stateInput" accept=".a26state" hidden>
     </header>
 
@@ -35,7 +35,8 @@
               <div class="overlay" id="overlay">
                 <p class="overlay-title">Kein Modul eingelegt</p>
                 <p>ROM-Datei (.a26, .bin, .rom) hierher ziehen oder über „ROM laden“ öffnen.</p>
-                <p class="muted">Die Dateien bleiben in diesem Browser und werden nicht hochgeladen.</p>
+                <button type="button" class="btn primary continue" id="btnContinue" hidden>Weiterspielen</button>
+                <p class="muted">Die Dateien bleiben in diesem Browser und werden nicht hochgeladen. Zuletzt gespielte Module werden nur lokal in diesem Browser gemerkt.</p>
               </div>
               <div class="toast" id="toast" role="status" aria-live="polite"></div>
             </div>
@@ -92,6 +93,15 @@
           <p class="error" id="errorBox" role="alert" hidden></p>
         </section>
 
+        <section class="card" aria-labelledby="hRecent">
+          <h2 id="hRecent">Zuletzt gespielt</h2>
+          <ul class="recent" id="recentList" aria-label="Zuletzt gespielte Module"></ul>
+          <div class="btn-row">
+            <button type="button" class="btn small" id="btnRecentClear" hidden>Alle entfernen</button>
+          </div>
+          <p class="muted small-print" id="recentNote"></p>
+        </section>
+
         <section class="card" aria-labelledby="hStates">
           <h2 id="hStates">Spielstände</h2>
           <ul class="slots" id="slots"></ul>
@@ -136,14 +146,25 @@
         <label class="field-row">Rechter Anschluss
           <select data-setting="controllers.1"><option value="joystick">Joystick</option><option value="paddles">Paddles</option><option value="none">Nichts</option></select></label>
         <label class="check"><input type="checkbox" data-setting="gamepad"> Gamepads verwenden</label>
-        <label class="check"><input type="checkbox" data-setting="mouse" data-on="paddle" data-off="off"> Maus als Paddle</label>
-        <label class="check"><input type="checkbox" data-setting="pointerLock"> Mauszeiger beim Spielen einfangen (Paddle)</label>
-        <label class="check"><input type="checkbox" data-setting="paddleInvert"> Paddle-Richtung umkehren</label>
-        <label class="range">Paddle-Tastentempo <input type="range" min="0.2" max="4" step="0.1" data-setting="paddleKeySpeed"></label>
         <label class="field-row">Touch-Steuerung
           <select data-setting="touch"><option value="auto">Automatisch</option><option value="on">Immer</option><option value="off">Aus</option></select></label>
         <label class="field-row">Touch steuert
           <select data-setting="touchPort" data-number="true"><option value="0">linken Anschluss</option><option value="1">rechten Anschluss</option></select></label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Paddles</legend>
+        <p class="muted small-print">Paddle 1 und 2 gehören zum linken, Paddle 3 und 4 zum rechten Anschluss (oben „Paddles“ wählen). Tasten: linker Joystick (Pfeile) dreht Paddle 1 mit Links/Rechts und Paddle 2 mit Hoch/Runter, rechter Joystick (W A S D) entsprechend Paddle 3 und 4. Alles wirkt gleichzeitig, so kann eine Person mit der Maus und die andere mit Tasten oder Gamepad spielen.</p>
+        <label class="check"><input type="checkbox" data-setting="mouse" data-on="paddle" data-off="off"> Maus als Paddle</label>
+        <label class="field-row">Maus steuert
+          <select data-setting="mousePaddle" data-number="true"><option value="0">Automatisch (erstes Paddle)</option><option value="1">Paddle 1</option><option value="2">Paddle 2</option><option value="3">Paddle 3</option><option value="4">Paddle 4</option></select></label>
+        <label class="check"><input type="checkbox" data-setting="pointerLock"> Mauszeiger beim Spielen einfangen (Esc gibt ihn frei)</label>
+        <label class="field-row">Gamepad 1 steuert
+          <select data-setting="padPaddles.0"><option value="12">Paddle 1 (linker Stick) und 2 (rechter Stick)</option><option value="34">Paddle 3 und 4</option><option value="1">nur Paddle 1</option><option value="2">nur Paddle 2</option><option value="3">nur Paddle 3</option><option value="4">nur Paddle 4</option><option value="off">kein Paddle</option></select></label>
+        <label class="field-row">Gamepad 2 steuert
+          <select data-setting="padPaddles.1"><option value="34">Paddle 3 (linker Stick) und 4 (rechter Stick)</option><option value="12">Paddle 1 und 2</option><option value="1">nur Paddle 1</option><option value="2">nur Paddle 2</option><option value="3">nur Paddle 3</option><option value="4">nur Paddle 4</option><option value="off">kein Paddle</option></select></label>
+        <label class="check"><input type="checkbox" data-setting="paddleInvert"> Paddle-Richtung umkehren</label>
+        <label class="range">Paddle-Tastentempo <input type="range" min="0.2" max="4" step="0.1" data-setting="paddleKeySpeed"></label>
       </fieldset>
 
       <fieldset>

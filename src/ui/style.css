@@ -87,15 +87,17 @@ body.dragging::after {
 .stage {
   position: relative; margin: 0 auto; background: #000; overflow: hidden; border-radius: 6px;
   aspect-ratio: 4 / 3;
+  width: min(100%, calc((100vh - 18rem) * 4 / 3));
   width: min(100%, calc((100dvh - 18rem) * 4 / 3));
   min-width: 14rem;
 }
-.stage canvas { position: absolute; inset: 0; margin: auto; display: block; outline-offset: -4px; image-rendering: pixelated; }
+.stage canvas { position: absolute; inset: 0; margin: auto; display: block; outline-offset: -4px; image-rendering: pixelated; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 .overlay {
   position: absolute; inset: 0; display: grid; align-content: center; justify-items: center; gap: 0.3rem;
   text-align: center; padding: 1.5rem; background: #0a0908; color: var(--muted);
 }
 .overlay p { margin: 0; max-width: 28rem; }
+.overlay .continue { margin: 0.6rem 0 0.3rem; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .overlay-title { color: var(--paper); font-size: 1.15rem; letter-spacing: 0.08em; text-transform: uppercase; }
 .toast {
   position: absolute; left: 50%; bottom: 0.8rem; transform: translate(-50%, 0.6rem); max-width: 90%;
@@ -116,7 +118,7 @@ body.dragging::after {
 .accent { height: 2px; background: var(--orange); border-radius: 1px; margin: 0 0.25rem; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35); }
 
 /* Lever switch: dark slot with a metal lever, up or down */
-.lever { all: unset; display: block; cursor: pointer; padding: 6px; border-radius: 6px; }
+.lever { all: unset; display: block; cursor: pointer; padding: 6px; border-radius: 6px; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
 .lever:focus-visible { outline: 3px solid var(--focus); outline-offset: 0; }
 .lever .slot {
   position: relative; display: block; width: 1.5rem; height: 3.6rem;
@@ -144,6 +146,8 @@ p.muted { margin: 0.15rem 0 0.7rem; font-size: 0.85rem; }
 .warn { margin: 0.4rem 0 0; color: var(--danger); font-size: 0.85rem; }
 
 .field-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin: 0.4rem 0; font-size: 0.9rem; }
+#btnRewind { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+select { max-width: 62%; text-overflow: ellipsis; }
 select, input[type="text"] {
   font: inherit; color: var(--paper); background: #0f0e0d; border: 1px solid #3a342e; border-radius: 4px; padding: 0.3rem 0.45rem; min-height: 2rem;
 }
@@ -156,11 +160,18 @@ input[type="checkbox"] { accent-color: var(--orange); width: 1.05rem; height: 1.
 .slot-info { display: grid; font-size: 0.85rem; }
 .slot-btns { grid-column: 1 / -1; display: flex; gap: 0.35rem; flex-wrap: wrap; }
 .btn-row { display: flex; gap: 0.5rem; }
+.recent { list-style: none; margin: 0 0 0.6rem; padding: 0; display: grid; gap: 0.1rem; }
+.recent:empty { display: none; }
+.recent-row { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; padding: 0.3rem 0; border-bottom: 1px solid var(--line); }
+.recent-info { display: grid; min-width: 0; font-size: 0.8rem; }
+.recent-play { all: unset; cursor: pointer; font-size: 0.92rem; color: var(--paper); overflow-wrap: anywhere; }
+.recent-play:hover { color: var(--focus); text-decoration: underline; }
+.recent-play:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 .status { margin: 0.8rem 0 0; min-height: 1.3em; font: 0.78rem var(--mono); color: var(--muted); }
 
 /* Touch controls */
-.touch { display: flex; justify-content: space-between; align-items: center; width: 100%; max-width: 30rem; padding: 0.25rem 0.5rem; touch-action: none; user-select: none; -webkit-user-select: none; }
+.touch { -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; display: flex; justify-content: space-between; align-items: center; width: 100%; max-width: 30rem; padding: 0.25rem 0.5rem; touch-action: none; user-select: none; -webkit-user-select: none; }
 .dpad {
   position: relative; width: 9rem; height: 9rem; border-radius: 50%; background: #141210; box-shadow: 0 0 0 2px #2c2824 inset;
   touch-action: none;
@@ -180,10 +191,23 @@ input[type="checkbox"] { accent-color: var(--orange); width: 1.05rem; height: 1.
 .fire.is-down { transform: translateY(4px); box-shadow: 0 1px 0 #4a1608, 0 0 0 3px #1a1210; }
 
 /* Fullscreen: picture only (plus touch controls) */
+/* The selectors are repeated on purpose: one unknown pseudo-class would invalidate a whole selector list. */
 .screen-area:fullscreen { background: #000; border-radius: 0; padding: 0; align-content: center; }
 .screen-area:fullscreen .bezel { background: #000; box-shadow: none; padding: 0; border-radius: 0; }
 .screen-area:fullscreen .stage { width: min(100vw, calc(100vh * 4 / 3)); border-radius: 0; }
 .screen-area:fullscreen:has(.touch:not([hidden])) .stage { width: min(100vw, calc((100vh - 11rem) * 4 / 3)); }
+.screen-area:-webkit-full-screen { background: #000; border-radius: 0; padding: 0; align-content: center; width: 100%; }
+.screen-area:-webkit-full-screen .bezel { background: #000; box-shadow: none; padding: 0; border-radius: 0; }
+.screen-area:-webkit-full-screen .stage { width: min(100vw, calc(100vh * 4 / 3)); border-radius: 0; }
+/* Pseudo fullscreen (iPhone Safari has no element fullscreen): the area covers the whole viewport. */
+html.has-pseudo-full, html.has-pseudo-full body { overflow: hidden; overscroll-behavior: none; }
+.screen-area.pseudo-full {
+  position: fixed; inset: 0; z-index: 60; background: #000; border-radius: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  align-content: center; width: auto;
+}
+.screen-area.pseudo-full .bezel { background: #000; box-shadow: none; padding: 0; border-radius: 0; }
+.screen-area.pseudo-full .stage { width: min(100vw, calc(100vh * 4 / 3)); width: min(100vw, calc(100dvh * 4 / 3)); border-radius: 0; }
+.screen-area.pseudo-full:has(.touch:not([hidden])) .stage { width: min(100vw, calc((100vh - 11rem) * 4 / 3)); width: min(100vw, calc((100dvh - 11rem) * 4 / 3)); }
 
 /* Debugger */
 .debugger { margin-top: 1.25rem; background: var(--card); border: 1px solid var(--line); border-top: 2px solid var(--orange); border-radius: 6px; padding: 0.8rem; }
@@ -226,7 +250,7 @@ input[type="checkbox"] { accent-color: var(--orange); width: 1.05rem; height: 1.
 .tree-val { font-family: var(--mono); text-align: right; }
 
 /* Settings dialog */
-dialog { background: #171513; color: var(--paper); border: 1px solid #3a342e; border-top: 3px solid var(--orange); border-radius: 8px; padding: 0; width: min(34rem, calc(100vw - 1.5rem)); max-height: calc(100dvh - 2rem); }
+dialog { background: #171513; color: var(--paper); border: 1px solid #3a342e; border-top: 3px solid var(--orange); border-radius: 8px; padding: 0; width: min(34rem, calc(100vw - 1.5rem)); max-height: calc(100vh - 2rem); max-height: calc(100dvh - 2rem); }
 dialog::backdrop { background: rgba(0, 0, 0, 0.7); }
 .settings-form { padding: 0 1.1rem 1.1rem; }
 .dlg-head { display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; background: #171513; padding: 0.8rem 0; z-index: 1; }

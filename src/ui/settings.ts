@@ -1,4 +1,5 @@
 import type { ControllerType } from '../core/types';
+import { DEFAULT_PAD_TARGETS, PAD_TARGETS, type PadTarget } from './paddle-map';
 import { DEFAULT_KEYMAP, cloneKeyMap, normalizeKeyMap, type KeyMap } from './keymap';
 
 export interface Settings {
@@ -18,6 +19,10 @@ export interface Settings {
   pointerLock: boolean;
   paddleInvert: boolean;
   paddleKeySpeed: number;
+  /** Paddle the mouse drives: 0 = automatic, 1..4 = that paddle. */
+  mousePaddle: number;
+  /** What gamepad 1 and gamepad 2 drive with their sticks. */
+  padPaddles: [PadTarget, PadTarget];
   gamepad: boolean;
   debugger: boolean;
   color: boolean;
@@ -31,7 +36,7 @@ export function defaultSettings(): Settings {
     scanlines: 0.35, mask: 0.15, curvature: 0.04, phosphor: 0.3,
     controllers: ['joystick', 'joystick'], keymap: cloneKeyMap(DEFAULT_KEYMAP),
     touch: 'auto', touchPort: 0, mouse: 'paddle', pointerLock: false, paddleInvert: false,
-    paddleKeySpeed: 1.2, gamepad: true, debugger: false, color: true, difficultyA: [false, false], rewind: true,
+    paddleKeySpeed: 1.2, mousePaddle: 0, padPaddles: [...DEFAULT_PAD_TARGETS], gamepad: true, debugger: false, color: true, difficultyA: [false, false], rewind: true,
   };
 }
 
@@ -49,6 +54,7 @@ export function normalizeSettings(raw: unknown): Settings {
   const ctl = ['joystick', 'paddles', 'none'] as const;
   const c = Array.isArray(r.controllers) ? r.controllers : [];
   const da = Array.isArray(r.difficultyA) ? r.difficultyA : [];
+  const pp = Array.isArray(r.padPaddles) ? r.padPaddles : [];
   return {
     volume: num(r.volume, d.volume, 0, 1),
     muted: bool(r.muted, d.muted),
@@ -66,6 +72,8 @@ export function normalizeSettings(raw: unknown): Settings {
     pointerLock: bool(r.pointerLock, d.pointerLock),
     paddleInvert: bool(r.paddleInvert, d.paddleInvert),
     paddleKeySpeed: num(r.paddleKeySpeed, d.paddleKeySpeed, 0.2, 4),
+    mousePaddle: Math.round(num(r.mousePaddle, 0, 0, 4)),
+    padPaddles: [oneOf(pp[0], PAD_TARGETS, d.padPaddles[0]), oneOf(pp[1], PAD_TARGETS, d.padPaddles[1])],
     gamepad: bool(r.gamepad, d.gamepad),
     debugger: bool(r.debugger, d.debugger),
     color: bool(r.color, d.color),

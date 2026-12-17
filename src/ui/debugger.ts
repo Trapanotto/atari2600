@@ -11,6 +11,8 @@ export interface DebuggerHost {
   isPaused(): boolean;
   setPaused(paused: boolean): void;
   step(kind: StepKind): void;
+  /** The set of breakpoints changed through the panel (13 bit addresses, sorted). */
+  breakpointsChanged?(addrs: number[]): void;
 }
 
 /** Renders a nested plain object generically as a definition list; values update in place. */
@@ -137,6 +139,19 @@ export class DebuggerPanel {
         el('small', null, 'Eingabetaste schreibt den Wert.')));
     const tia = el('section', { class: 'dbg-box dbg-tree', 'aria-label': 'TIA-Zustand' }, el('h3', null, 'TIA'), this.tiaRoot);
     const riot = el('section', { class: 'dbg-box dbg-tree', 'aria-label': 'RIOT-Zustand' }, el('h3', null, 'RIOT'), this.riotRoot);
+    // The listing is rebuilt several times a second while the game runs; a click needs mousedown and
+    // mouseup on the same element, which a rebuild in between destroys. So the mouse toggles on pointerdown
+    // (delegated), and click only serves keyboard activation (detail 0).
+    this.disEl.addEventListener('pointerdown', (e) => {
+      const g = (e.target as HTMLElement).closest?.<HTMLElement>('.gutter');
+      if (!g || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      e.preventDefault();
+      this.toggleBp(Number(g.dataset.addr));
+    });
+    this.disEl.addEventListener('click', (e) => {
+      const g = (e.target as HTMLElement).closest?.<HTMLElement>('.gutter');
+      if (g && e.detail === 0) this.toggleBp(Number(g.dataset.addr));
+    });
     this.root.append(toolbar, el('div', { class: 'dbg-grid' }, cpu, beam, dis, ram, tia, riot));
   }
 
@@ -158,6 +173,16 @@ export class DebuggerPanel {
     this.ramCells[i].classList.add('sel');
     this.ramAddr.textContent = `$${hex(0x80 + i, 2)}`;
     this.ramInput.value = hex(this.con?.riot.ram[i] ?? 0, 2);
+  }
+
+  /** Replaces all breakpoints (e.g. when another ROM is loaded) without reporting a change. */
+  setBreakpoints(addrs: Iterable<number>): void {
+    this.bps.clear();
+    for (const a of addrs) this.bps.add(a & 0x1fff);
+    if (this.con) { this.con.breakpoints.clear(); for (const a of this.bps) this.con.breakpoints.add(a); }
+    this.renderBps();
+    this.disSig = '';
+    if (this.visible) this.update(true);
   }
 
   setConsole(con: Console | null): void {
@@ -187,6 +212,7 @@ export class DebuggerPanel {
     this.renderBps();
     this.disSig = '';
     this.update(true);
+    this.host.breakpointsChanged?.([...this.bps].sort((x, y) => x - y));
   }
 
   private renderBps(): void {
@@ -208,7 +234,7 @@ export class DebuggerPanel {
     const c = this.con;
     const cpu = c.cpu;
     const r = this.regs;
-    r.pc.set(`$${hex(cpu.pc, 4)}`);
+    r.pc.set(`$${hex(cpu.instructionAddress, 4)}`);
     r.a.set(`$${hex(cpu.a, 2)}  ${cpu.a}`);
     r.x.set(`$${hex(cpu.x, 2)}  ${cpu.x}`);
     r.y.set(`$${hex(cpu.y, 2)}  ${cpu.y}`);
@@ -231,7 +257,7 @@ export class DebuggerPanel {
   private updateDis(): void {
     const c = this.con;
     if (!c) return;
-    const pc = c.cpu.pc & 0xffff;
+    const pc = c.cpu.instructionAddress;
     const read = (a: number): number => c.peek(a);
     const { lines, pcIndex } = disasmWindow(read, disassemble, pc, 6, 12);
     const sig = `${pc}|${[...this.bps].join(',')}|` + lines.map((l) => l.bytes.join(',')).join(';');
@@ -241,8 +267,7 @@ export class DebuggerPanel {
     lines.forEach((l, i) => {
       const key = l.addr & 0x1fff;
       const on = this.bps.has(key);
-      const gut = el('button', { type: 'button', class: 'gutter', 'aria-pressed': on, 'aria-label': `Breakpoint bei $${hex(l.addr, 4)}` }, on ? '●' : '');
-      gut.addEventListener('click', () => this.toggleBp(key));
+      const gut = el('button', { type: 'button', class: 'gutter', 'data-addr': key, 'aria-pressed': String(on), 'aria-label': `Breakpoint bei ${hex(l.addr, 4)}` }, on ? '●' : '');
       const row = el('div', { class: `dis-row${i === pcIndex ? ' pc' : ''}${on ? ' bp' : ''}`, role: 'listitem' },
         gut,
         el('span', { class: 'mono addr' }, hex(l.addr, 4)),

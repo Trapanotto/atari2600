@@ -1,11 +1,20 @@
 /**
- * TIA audio: two identical channels, each a 5 bit frequency divider feeding a waveform
- * generator built from a 4 bit poly, a 5 bit poly, a 9 bit poly, a divide-by-31 pattern
- * and divide-by-2 / divide-by-3 stages, selected by AUDC.
+ * TIA audio: two identical channels. Each is the hardware datapath: a 5 bit AUDF divider that
+ * enables the channel every AUDF+1 audio clocks, a 5 bit noise shift register (poly5,
+ * n2 xor n0 feedback) and a 4 bit pulse shift register whose bit 0 switches the volume DAC.
+ * AUDC bits 0-1 select when the pulse register advances (always / at the two divide-by-31 window
+ * states of the noise register / when the noise tap is 1) and, with 00, swap the noise feedback
+ * tap for the pulse register so both form the 9 bit poly. AUDC bits 2-3 select the pulse feedback
+ * (poly4 / divide by 2 / follow the noise tap / divide by 3). AUDC 0 forces 1s into the noise
+ * register and 0s into the pulse register (constant level). All waveforms, including the 13:18
+ * divide-by-31 duty, follow from that structure, and switching AUDC keeps the shared register
+ * contents as the chip does.
  *
- * The audio clock runs twice per scanline. Each audio clock has two phases (see Tia):
- * phase 0 steps the frequency divider, phase 1 clocks the waveform logic when the divider
- * produced a pulse and latches the channel output.
+ * The audio clock runs twice per scanline in two phases (see Tia): phase 0 compares the divider
+ * and latches the shift decisions from the pre-clock state, phase 1 loads the divider and shifts.
+ *
+ * Structure and decodes follow the TIA schematics as modelled by Stella's AudioChannel and the
+ * MIT-licensed missingno core; the lock-state escapes are not verified on hardware.
  */
 import type { StateReader, StateWriter } from '../types';
 
@@ -44,11 +53,12 @@ export class AudioOutput {
 }
 
 /**
- * Non-linear mix of the two 4 bit volumes. The TIA audio outputs are open-drain current
- * sinks summed into one pull-up resistor, so the output saturates as the sum grows.
- * f(s) = s / (s + K), normalised so f(30) = 1.
+ * Non-linear mix of the two 4 bit volumes. Both audio pins are tied to one pull-up resistor and
+ * each volume bit sinks current through a binary weighted leg (LSB leg about 30 times the
+ * pull-up), so only the sum s of both volumes counts and the level saturates:
+ * f(s) = s / (s + 30), normalised so f(30) = 1. (The same constant as Stella's mixing table.)
  */
-const MIX_K = 20;
+const MIX_K = 30;
 export const MIX_TABLE: Float32Array = (() => {
   const t = new Float32Array(31);
   const norm = (30 + MIX_K) / 30;
@@ -63,136 +73,73 @@ export class AudioChannel {
   audv = 0;
   /** 5 bit frequency divider counter. */
   private div = 0;
-  /** Divider produced a pulse at phase 0; consumed at phase 1. */
-  private pulse = false;
-  /** 4 bit poly, x^4 + x^3 + 1 (period 15). */
-  private p4 = 0x0f;
-  /** 5 bit poly, x^5 + x^3 + 1 (period 31). */
-  private p5 = 0x1f;
-  /** 9 bit poly, x^9 + x^5 + 1 (period 511). */
-  private p9 = 0x1ff;
-  /** Divide-by-31 pattern position 0..30: high for 13 steps, low for 18. */
-  private d31 = 0;
-  /** Divide-by-3 counter for AUDC 12..15. */
-  private d3 = 0;
-  /** Current waveform bit. */
-  out = 0;
+  /** 4 bit pulse register; bit 3 takes the feedback, bit 0 drives the DAC (conducting when 0). */
+  private pulse = 0;
+  /** 5 bit noise register; bit 4 takes the feedback, bit 0 is the tap. */
+  private noise = 0x1f;
+  /** Latched at phase 0: divider match, noise feedback, noise tap, pulse advance. */
+  private enable = false;
+  private noiseFb = false;
+  private tap = false;
+  private advance = false;
 
   reset(): void {
     this.audc = this.audf = this.audv = 0;
     this.div = 0;
-    this.pulse = false;
-    this.p4 = 0x0f;
-    this.p5 = 0x1f;
-    this.p9 = 0x1ff;
-    this.d31 = 0;
-    this.d3 = 0;
-    this.out = 0;
+    this.pulse = 0;
+    this.noise = 0x1f;
+    this.enable = this.noiseFb = this.tap = this.advance = false;
   }
 
+  /** Phase 0: divider compare; shift decisions from the current register contents. */
   phase0(): void {
-    if (this.div === this.audf) {
-      this.div = 0;
-      this.pulse = true;
-    } else {
-      this.div = (this.div + 1) & 31;
-    }
+    this.enable = this.div === this.audf;
+    if (!this.enable) return;
+    const audc = this.audc;
+    const n = this.noise;
+    const tap = (n & 1) !== 0;
+    this.tap = tap;
+    const sel = audc & 3;
+    // Pulse advance: always / divide-by-31 window (n4..n1 = 0001, two states per period) / tap.
+    this.advance = sel < 2 ? true : sel === 2 ? (n & 0x1e) === 0x02 : tap;
+    // Noise feedback: n2 xor n0, or (AUDC bits 0-1 = 0) not(p0) xor n0: the 9 bit chain.
+    const mid = sel === 0 ? (this.pulse & 1) === 0 : (n & 4) !== 0;
+    const escape = n === 0 && (sel !== 0 || this.pulse === 15);
+    this.noiseFb = escape || audc === 0 || mid !== tap;
   }
 
+  /** Phase 1: divider load, noise shift, pulse shift with its AUDC selected feedback. */
   phase1(): void {
-    if (!this.pulse) return;
-    this.pulse = false;
-    this.step();
-  }
-
-  /** One waveform clock (exported for tests through phase0/phase1). */
-  private step(): void {
-    const p5out = this.p5 & 1;
-    const d31 = this.d31;
-    // Divide-by-31 produces two edges per period: at the start of the high and of the low part.
-    const edge31 = d31 === 0 || d31 === 13;
-    switch (this.audc & 15) {
-      case 0:
-      case 11:
-        this.out = 1;
-        break;
-      case 1:
-        this.shiftP4();
-        this.out = this.p4 & 1;
-        break;
-      case 2:
-        if (edge31) this.shiftP4();
-        this.out = this.p4 & 1;
-        break;
-      case 3:
-        if (p5out) this.shiftP4();
-        this.out = this.p4 & 1;
-        break;
-      case 4:
-      case 5:
-        this.out ^= 1;
-        break;
-      case 6:
-        if (edge31) this.out ^= 1;
-        break;
-      case 7:
-        if (p5out) this.out ^= 1;
-        break;
-      case 8: {
-        const p = this.p9;
-        this.p9 = (p >> 1) | ((((p >> 0) ^ (p >> 4)) & 1) << 8);
-        this.out = this.p9 & 1;
-        break;
-      }
-      case 9:
-        this.out = p5out;
-        break;
-      case 10:
-        this.out = d31 < 13 ? 1 : 0;
-        break;
-      case 12:
-      case 13:
-        this.div3();
-        break;
-      case 14:
-        if (edge31) this.div3();
-        break;
-      case 15:
-        if (p5out) this.div3();
-        break;
+    const enable = this.enable;
+    this.div = enable ? 0 : (this.div + 1) & 31;
+    if (!enable) return;
+    this.enable = false;
+    this.noise = (this.noise >> 1) | (this.noiseFb ? 0x10 : 0);
+    if (!this.advance) return;
+    const p = this.pulse;
+    const audc = this.audc;
+    let fb: boolean;
+    switch (audc >> 2) {
+      case 0: fb = ((p ^ (p >> 1)) & 1) === 0 && p !== 15; break; // poly4
+      case 1: fb = (p & 8) === 0; break; // divide by 2
+      case 2: fb = !this.tap; break; // follow the noise tap
+      default: fb = (p & 2) === 0 && ((p & 4) === 0 || (p & 8) !== 0); // divide by 3
     }
-    // The 5 bit poly and the divide-by-31 run on every waveform clock.
-    const q = this.p5;
-    this.p5 = (q >> 1) | ((((q >> 0) ^ (q >> 2)) & 1) << 4);
-    this.d31 = d31 === 30 ? 0 : d31 + 1;
+    this.pulse = (p >> 1) | (fb && audc !== 0 ? 8 : 0);
   }
 
-  private shiftP4(): void {
-    const p = this.p4;
-    this.p4 = (p >> 1) | ((((p >> 0) ^ (p >> 1)) & 1) << 3);
-  }
-
-  private div3(): void {
-    if (++this.d3 === 3) {
-      this.d3 = 0;
-      this.out ^= 1;
-    }
-  }
-
-  /** 0..15 */
-  get level(): number { return this.out ? this.audv : 0; }
+  /** Conducting volume 0..15. */
+  get level(): number { return (this.pulse & 1) === 0 ? this.audv : 0; }
 
   saveState(w: StateWriter): void {
     w.u8(this.audc); w.u8(this.audf); w.u8(this.audv);
-    w.u8(this.div); w.bool(this.pulse);
-    w.u8(this.p4); w.u8(this.p5); w.i32(this.p9);
-    w.u8(this.d31); w.u8(this.d3); w.u8(this.out);
+    w.u8(this.div); w.u8(this.pulse); w.u8(this.noise);
+    w.bool(this.enable); w.bool(this.noiseFb); w.bool(this.tap); w.bool(this.advance);
   }
 
   loadState(r: StateReader): void {
-    this.audc = r.u8(); this.audf = r.u8(); this.audv = r.u8();
-    this.div = r.u8(); this.pulse = r.bool();
-    this.p4 = r.u8(); this.p5 = r.u8(); this.p9 = r.i32();
-    this.d31 = r.u8(); this.d3 = r.u8(); this.out = r.u8();
+    this.audc = r.u8() & 15; this.audf = r.u8() & 31; this.audv = r.u8() & 15;
+    this.div = r.u8() & 31; this.pulse = r.u8() & 15; this.noise = r.u8() & 31;
+    this.enable = r.bool(); this.noiseFb = r.bool(); this.tap = r.bool(); this.advance = r.bool();
   }
 }

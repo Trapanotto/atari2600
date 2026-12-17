@@ -160,6 +160,19 @@ start:  ldx #$FF
     expect(detectRegion(pal)).toBe('PAL');
   });
 
+  it('reports the address of the instruction in progress at any cycle', () => {
+    const c = new Console(assemble(demoSource));
+    run(c, 2);
+    while (!c.cpu.atInstructionStart) c.stepCycle();
+    for (let i = 0; i < 500; i++) {
+      const start = c.cpu.pc;
+      do {
+        expect(c.cpu.instructionAddress).toBe(start);
+        c.stepCycle();
+      } while (!c.cpu.atInstructionStart);
+    }
+  });
+
   it('stops at breakpoints and continues from them', () => {
     const c = new Console(assemble(demoSource));
     run(c, 3);

@@ -1,4 +1,7 @@
 import { LINE_PIXELS } from '../core/types';
+import {
+  BEAM_MEAN, CRT_EXPOSURE, SCAN_FADE_HI, SCAN_FADE_LO, bandFade, maskAmount, maskPitch,
+} from './crt-math';
 import { blendPhosphor, fitPicture } from './video-convert';
 
 export interface RenderOptions {
@@ -18,16 +21,45 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
+const f = (n: number): string => (Number.isInteger(n) ? n.toFixed(1) : String(n));
+
+/** GLSL mirror of crt-math.ts; the constants are shared so shader and tests cannot drift apart. */
 const FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D uTex;
 uniform vec2 uSrc;
 uniform float uCrt;
 uniform float uScan;
-uniform float uMask;
+uniform float uMaskAmt;
+uniform float uPitch;
 uniform float uCurve;
 in vec2 vUv;
 out vec4 outColor;
+
+const float PI = 3.14159265;
+const float SCAN_LO = ${f(SCAN_FADE_LO)};
+const float SCAN_HI = ${f(SCAN_FADE_HI)};
+const float BEAM_MEAN = ${f(BEAM_MEAN)};
+const float EXPOSURE = ${f(CRT_EXPOSURE)};
+
+float sinc(float x) { float a = PI * x; return a < 1e-4 ? 1.0 : sin(a) / a; }
+
+// scanlineGain(): beam profile integrated over the pixel footprint of w rows, faded at Nyquist.
+float scanGain(float y, float w) {
+  float amp = uScan * smoothstep(SCAN_LO, SCAN_HI, 1.0 / max(w, 1e-4));
+  float t = 2.0 * PI * (fract(y) - 0.5);
+  float beam = BEAM_MEAN + 0.5 * cos(t) * sinc(w) + 0.125 * cos(2.0 * t) * sinc(2.0 * w);
+  return (1.0 - amp + amp * beam) / (1.0 - amp * (1.0 - BEAM_MEAN)) * EXPOSURE;
+}
+
+// sharpBilinear(): sample position for a LINEAR sampler, per axis.
+vec2 sharpBilinear(vec2 p, vec2 w) {
+  w = clamp(w, 1e-4, 1.0);
+  vec2 b = floor(p + 0.5);
+  vec2 wr = clamp((p - b) / w + 0.5, 0.0, 1.0);
+  return b - 0.5 + wr;
+}
+
 void main() {
   vec2 uv = vUv;
   float edge = 1.0;
@@ -37,17 +69,17 @@ void main() {
     c *= 1.0 + uCurve * vec2(c.y * c.y, c.x * c.x);
     uv = c * 0.5 + 0.5;
     vec2 d = min(uv, 1.0 - uv);
-    edge = smoothstep(0.0, 0.006, min(d.x, d.y));
-    float y = uv.y * uSrc.y;
-    float f = fract(y);
-    vec2 suv = vec2(uv.x, (floor(y) + 0.5) / uSrc.y);
-    col = texture(uTex, suv).rgb;
-    float beam = 0.5 + 0.5 * cos((f - 0.5) * 6.2831853);
-    beam = pow(beam, 0.7);
-    col *= mix(1.0, beam, uScan) * (1.0 + uScan * 0.3);
-    float t = mod(floor(gl_FragCoord.x), 3.0);
-    vec3 m = vec3(t < 0.5 ? 1.0 : 0.0, (t > 0.5 && t < 1.5) ? 1.0 : 0.0, t > 1.5 ? 1.0 : 0.0);
-    col *= (1.0 - uMask) + uMask * 3.0 * m;
+    vec2 fw = max(fwidth(uv), 1e-5);
+    edge = clamp(min(d.x / fw.x, d.y / fw.y) + 0.5, 0.0, 1.0);
+    vec2 p = uv * uSrc;
+    vec2 w = fwidth(p);
+    col = texture(uTex, sharpBilinear(p, w) / uSrc).rgb;
+    col *= scanGain(p.y, w.y);
+    // maskGain(): whole-pixel triad, mean 1, strength already faded by size on the CPU side.
+    float t = mod(floor(gl_FragCoord.x), uPitch);
+    float stripe = floor(t * 3.0 / uPitch);
+    vec3 m = vec3(stripe < 0.5 ? 1.0 : 0.0, (stripe > 0.5 && stripe < 1.5) ? 1.0 : 0.0, stripe > 1.5 ? 1.0 : 0.0);
+    col *= (1.0 - uMaskAmt) + uMaskAmt * 3.0 * m;
   } else {
     col = texture(uTex, uv).rgb;
   }
@@ -70,6 +102,11 @@ export class Renderer {
   private opts: RenderOptions = { sharp: false, crt: true, scanlines: 0.35, mask: 0.15, curvature: 0.04, phosphor: 0.3 };
   private avail = { w: 320, h: 240 };
   private hasFrame = false;
+  private cssW = 0;
+  private cssH = 0;
+  /** True once the browser reported devicePixelContentBoxSize (exact device pixels). */
+  exact = false;
+  private snap: { cssW: number; cssH: number; dpr: number; pxW: number; pxH: number } | null = null;
   onBackendNote: ((msg: string) => void) | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement, forceFallback = false) {
@@ -84,6 +121,7 @@ export class Renderer {
       this.backend = 'canvas2d';
       this.ctx2d = canvas.getContext('2d', { alpha: false });
     }
+    this.observeDevicePixels();
   }
 
   private initGL(gl: WebGL2RenderingContext): boolean {
@@ -101,7 +139,7 @@ export class Renderer {
       gl.linkProgram(p);
       if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? 'link');
       this.prog = p;
-      for (const n of ['uTex', 'uSrc', 'uCrt', 'uScan', 'uMask', 'uCurve']) this.uni[n] = gl.getUniformLocation(p, n);
+      for (const n of ['uTex', 'uSrc', 'uCrt', 'uScan', 'uMaskAmt', 'uPitch', 'uCurve']) this.uni[n] = gl.getUniformLocation(p, n);
       this.tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, this.tex);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -140,15 +178,67 @@ export class Renderer {
     this.redraw();
   }
 
+  /**
+   * Sizes the canvas so that its backing store has exactly one pixel per device pixel. Any CSS
+   * rescaling of the canvas would resample the carefully band-limited picture and bring the moiré back.
+   */
   private layout(): void {
     const dpr = window.devicePixelRatio || 1;
     const fit = fitPicture(this.avail.w, this.avail.h, this.srcH, this.opts.sharp && !this.opts.crt, dpr);
-    if (this.canvas.width !== fit.pxW || this.canvas.height !== fit.pxH) {
-      this.canvas.width = fit.pxW;
-      this.canvas.height = fit.pxH;
+    let pxW = fit.pxW, pxH = fit.pxH;
+    const s = this.snap;
+    // The browser reported how many device pixels it really gives this CSS size (fractional zoom levels).
+    if (s && s.cssW === fit.cssW && s.cssH === fit.cssH && s.dpr === dpr) { pxW = s.pxW; pxH = s.pxH; }
+    this.cssW = fit.cssW;
+    this.cssH = fit.cssH;
+    if (this.canvas.width !== pxW || this.canvas.height !== pxH) {
+      this.canvas.width = pxW;
+      this.canvas.height = pxH;
     }
     this.canvas.style.width = `${fit.cssW}px`;
     this.canvas.style.height = `${fit.cssH}px`;
+  }
+
+  /** Reaction of the ResizeObserver on the canvas: adopt the size the browser really allots in device pixels. */
+  private onCanvasResize(entry: ResizeObserverEntry): void {
+    let w = 0, h = 0;
+    const dp = (entry as ResizeObserverEntry & { devicePixelContentBoxSize?: readonly ResizeObserverSize[] }).devicePixelContentBoxSize;
+    if (dp && dp.length > 0) { w = dp[0].inlineSize; h = dp[0].blockSize; this.exact = true; }
+    else {
+      // Safari has no devicePixelContentBox: derive the device size from the CSS size and the current ratio.
+      const cb = entry.contentBoxSize?.[0];
+      const dpr = window.devicePixelRatio || 1;
+      w = Math.round((cb ? cb.inlineSize : entry.contentRect.width) * dpr);
+      h = Math.round((cb ? cb.blockSize : entry.contentRect.height) * dpr);
+    }
+    if (w < 1 || h < 1 || !this.cssW) return;
+    if (Math.abs(w - this.canvas.width) > 3 || Math.abs(h - this.canvas.height) > 3) return; // stale, mid-layout
+    if (w === this.canvas.width && h === this.canvas.height) return;
+    this.snap = { cssW: this.cssW, cssH: this.cssH, dpr: window.devicePixelRatio || 1, pxW: w, pxH: h };
+    this.layout();
+    this.redraw();
+  }
+
+  /** Observes the canvas (device-pixel box where available) and the devicePixelRatio (page zoom, moving between screens). */
+  private observeDevicePixels(): void {
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver((entries) => { for (const e of entries) this.onCanvasResize(e); });
+      try { ro.observe(this.canvas, { box: 'device-pixel-content-box' }); } catch { ro.observe(this.canvas); }
+    }
+    this.watchDpr();
+  }
+
+  private watchDpr(): void {
+    if (typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    const changed = (): void => {
+      if (mq.removeEventListener) mq.removeEventListener('change', changed); else mq.removeListener?.(changed);
+      this.snap = null;
+      this.layout();
+      this.redraw();
+      this.watchDpr();
+    };
+    if (mq.addEventListener) mq.addEventListener('change', changed); else mq.addListener?.(changed);
   }
 
   /** Texels of the current picture (after phosphor), LINE_PIXELS * height. */
@@ -192,7 +282,9 @@ export class Renderer {
       gl.uniform2f(this.uni.uSrc, LINE_PIXELS, this.srcH);
       gl.uniform1f(this.uni.uCrt, this.opts.crt ? 1 : 0);
       gl.uniform1f(this.uni.uScan, this.opts.scanlines);
-      gl.uniform1f(this.uni.uMask, this.opts.mask);
+      const ppt = this.canvas.width / LINE_PIXELS;
+      gl.uniform1f(this.uni.uMaskAmt, maskAmount(this.opts.mask, ppt));
+      gl.uniform1f(this.uni.uPitch, maskPitch(ppt));
       gl.uniform1f(this.uni.uCurve, this.opts.curvature);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       return;
@@ -216,9 +308,16 @@ export class Renderer {
     ctx.imageSmoothingEnabled = !this.opts.sharp || this.opts.crt;
     ctx.drawImage(this.off, 0, 0, W, H);
     if (this.opts.crt && this.opts.scanlines > 0) {
+      // Same Nyquist fade as the shader, and whole-pixel bars so the bars do not beat against the pixel grid.
       const rh = H / this.srcH;
-      ctx.fillStyle = `rgba(0,0,0,${(this.opts.scanlines * 0.6).toFixed(3)})`;
-      for (let y = 0; y < this.srcH; y++) ctx.fillRect(0, y * rh + rh * 0.62, W, rh * 0.38);
+      const a = this.opts.scanlines * 0.6 * bandFade(rh, SCAN_FADE_LO, SCAN_FADE_HI);
+      if (a > 0.004) {
+        ctx.fillStyle = `rgba(0,0,0,${a.toFixed(3)})`;
+        for (let y = 0; y < this.srcH; y++) {
+          const y0 = Math.round(y * rh + rh * 0.62), y1 = Math.round((y + 1) * rh);
+          if (y1 > y0) ctx.fillRect(0, y0, W, y1 - y0);
+        }
+      }
     }
   }
 

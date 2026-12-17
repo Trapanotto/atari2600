@@ -3,3 +3,4 @@ dist
 *.a26
 *.bin
 !public/demo.a26
+tests/external/

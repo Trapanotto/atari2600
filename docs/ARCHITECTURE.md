@@ -28,6 +28,7 @@ class Cpu6507 implements Stateful {
   constructor(bus: Bus);
   a; x; y; sp; pc: number;        // pc: 16 bit. At an instruction boundary: address of the next opcode
   p: number;                      // status, NV1BDIZC (getter/setter is fine)
+  readonly instructionAddress: number;       // address of the instruction in progress (debugger)
   readonly atInstructionStart: boolean;      // next tick fetches an opcode
   readonly justFinishedInstruction: boolean; // the last tick completed an instruction
   readonly jammed: boolean;       // KIL/JAM executed

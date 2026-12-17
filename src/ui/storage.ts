@@ -1,4 +1,5 @@
 /** IndexedDB store for savestates (several slots per ROM, thumbnail and time). */
+import { Idb } from './idb';
 
 export interface StateRecord {
   key: string;
@@ -22,56 +23,33 @@ export function fnv1aHex(data: Uint8Array): string {
 }
 
 export class StateStore {
-  private db: Promise<IDBDatabase> | null = null;
+  private readonly idb = new Idb({
+    name: DB_NAME,
+    version: 1,
+    upgrade: (db) => {
+      const store = db.createObjectStore(STORE, { keyPath: 'key' });
+      store.createIndex('romKey', 'romKey');
+    },
+  }, STORE);
 
-  get available(): boolean { return typeof indexedDB !== 'undefined'; }
-
-  private open(): Promise<IDBDatabase> {
-    if (!this.db) {
-      this.db = new Promise((resolve, reject) => {
-        if (!this.available) { reject(new Error('IndexedDB ist in diesem Browser nicht verfügbar.')); return; }
-        let req: IDBOpenDBRequest;
-        try { req = indexedDB.open(DB_NAME, 1); } catch (e) { reject(e); return; }
-        req.onupgradeneeded = () => {
-          const store = req.result.createObjectStore(STORE, { keyPath: 'key' });
-          store.createIndex('romKey', 'romKey');
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(new Error('Speicher konnte nicht geöffnet werden (privater Modus?).'));
-        req.onblocked = () => reject(new Error('Speicher ist durch einen anderen Tab blockiert.'));
-      });
-      this.db.catch(() => { this.db = null; });
-    }
-    return this.db;
-  }
-
-  private async run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-    const db = await this.open();
-    return new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(STORE, mode);
-      const req = fn(tx.objectStore(STORE));
-      tx.oncomplete = () => resolve(req.result);
-      tx.onerror = () => reject(new Error('Speichern fehlgeschlagen: ' + (tx.error?.message ?? 'unbekannter Fehler')));
-      tx.onabort = () => reject(new Error('Speichern abgebrochen: ' + (tx.error?.message ?? 'Speicher voll?')));
-    });
-  }
+  get available(): boolean { return this.idb.available; }
 
   async put(romKey: string, slot: number, thumb: string, data: Uint8Array): Promise<StateRecord> {
     const rec: StateRecord = { key: `${romKey}:${slot}`, romKey, slot, time: Date.now(), thumb, data };
-    await this.run('readwrite', (s) => s.put(rec));
+    await this.idb.run('readwrite', (s) => s.put(rec));
     return rec;
   }
 
   async get(romKey: string, slot: number): Promise<StateRecord | undefined> {
-    return (await this.run('readonly', (s) => s.get(`${romKey}:${slot}`))) as StateRecord | undefined;
+    return (await this.idb.run('readonly', (s) => s.get(`${romKey}:${slot}`))) as StateRecord | undefined;
   }
 
   async list(romKey: string): Promise<StateRecord[]> {
-    const all = (await this.run('readonly', (s) => s.index('romKey').getAll(romKey))) as StateRecord[];
+    const all = (await this.idb.run('readonly', (s) => s.index('romKey').getAll(romKey))) as StateRecord[];
     return all.sort((a, b) => a.slot - b.slot);
   }
 
   async remove(romKey: string, slot: number): Promise<void> {
-    await this.run('readwrite', (s) => s.delete(`${romKey}:${slot}`));
+    await this.idb.run('readwrite', (s) => s.delete(`${romKey}:${slot}`));
   }
 }

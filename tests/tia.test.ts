@@ -165,7 +165,8 @@ describe('TIA object positions', () => {
   });
 
   it('RESMP centres the missile on the player', () => {
-    for (const [nusiz, offset] of [[0, 4], [5, 8], [7, 16]]) {
+    // First pixel 4 / 6 / 10 clocks right of the player's own first pixel (tia-render/missile-reset-lock).
+    for (const [nusiz, offset] of [[0, 4], [5, 6], [7, 10]]) {
       const t = make();
       t.write(COLUP0, C0); t.write(GRP0, 0); t.write(NUSIZ0, nusiz);
       wr(t, 40, RESP0, 0); // player at 57
@@ -307,12 +308,17 @@ describe('TIA HMOVE', () => {
       finishLine(t);
       return t;
     }
-    /** Lit pixels by phase (start pixel & 3) and width, relative to the regular start. */
-    const pattern = (phase: number, width: number): number[] => {
-      if (phase === 2) return [];
-      if (phase === 3) return width < 4 ? [-1, 0] : [0, 1, 2];
-      const n = Math.min(width, phase === 0 ? 2 : 1);
-      return [0, 1].slice(0, n);
+    /**
+     * Lit pixels by residue (start pixel & 3) and width, relative to the regular start
+     * (missingno-vcs-tests tia-timing/hmove-stuck-widths): a stuff merged into the edge before the
+     * first pixel swallows a 1 clock dot (residue 2); at residue 3 the bar gains a leading clock,
+     * and from width 4 on loses its last one.
+     */
+    const pattern = (residue: number, width: number): number[] => {
+      const all = Array.from({ length: width }, (_, i) => i);
+      if (residue === 2 && width === 1) return [];
+      if (residue === 3) return width <= 2 ? [-1, ...all] : [-1, ...all.slice(0, -1)];
+      return all;
     };
 
     it.each([[0x00, 1], [0x10, 2], [0x20, 4], [0x30, 8]])('NUSIZ $%i: moves 17 pixels per line with a four line pattern', (nusiz, width) => {
@@ -374,6 +380,130 @@ describe('TIA HMOVE', () => {
     wr(t, 20, RESP0, 0); // hpos 60: after pulses at 16..44 stopped (counter 7 at 44)
     finishLine(t);
     expect(firstOf(finishLine(t), C0)).toBe(11);
+  });
+});
+
+describe('TIA object pipeline (missingno-vcs-tests mechanisms)', () => {
+  const litOf = (l: Uint8Array, color: number): number[] => Array.from(l).flatMap((v, x) => (v === color ? [x] : []));
+
+  it('RESBL draws on the strobe line, RESMx only from the next line on', () => {
+    for (const c of [35, 41, 52]) {
+      const t = make();
+      t.write(COLUPF, CPF); t.write(ENABL, 2); t.write(COLUP0, C0); t.write(ENAM0, 2);
+      wr(t, 70, RESBL, 0); t.write(RESM0, 0); // park both far right
+      finishLine(t);
+      wr(t, c, RESBL, 0); t.write(RESM0, 0);
+      const strobe = finishLine(t);
+      const x = 3 * c - 68 + 4;
+      expect(litOf(strobe, CPF), `ball, cycle ${c}`).toEqual([x]);
+      expect(litOf(strobe, C0), `missile, cycle ${c}`).toEqual([]);
+      expect(litOf(finishLine(t), C0)).toEqual([x]);
+    }
+  });
+
+  it('a NUSIZ write in HBLANK resizes the player on the same line', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0xff);
+    wr(t, 10, RESP0, 0); // x = 3
+    finishLine(t);
+    expect(litOf(finishLine(t), C0)).toEqual([3, 4, 5, 6, 7, 8, 9, 10]);
+    wr(t, 10, NUSIZ0, 5); // lands in HBLANK: double width, one clock later
+    const l = finishLine(t);
+    expect(firstOf(l, C0)).toBe(4);
+    expect(countOf(l, C0)).toBe(16);
+  });
+
+  it('a pending START rides through RESP0 and draws 5 clocks after the strobe', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80);
+    wr(t, 49, RESP0, 0); // x = 84: START delivered at hpos 149
+    finishLine(t);
+    expect(litOf(finishLine(t), C0)).toEqual([84]);
+    wr(t, 50, RESP0, 0); // strobe level holds the delivery wrap at 149
+    expect(litOf(finishLine(t), C0)).toEqual([87]);
+    expect(litOf(finishLine(t), C0)).toEqual([87]);
+  });
+
+  it('HMOVE in the last cycles of a line combs and moves the next line', () => {
+    for (const [cycle, comb] of [[74, false], [75, true]] as const) {
+      const t = make();
+      t.write(COLUBK, CBK); t.write(COLUP1, C1); t.write(ENAM1, 2);
+      wr(t, 43, RESM1, 0); // x = 65
+      t.write(HMM1, 0x80); // no stuffing: only the comb's 8 withheld clocks move it
+      finishLine(t);
+      wr(t, cycle, HMOVE, 0);
+      expect(firstOf(finishLine(t), C1)).toBe(65);
+      const next = finishLine(t);
+      expect(next[0] === 0, `cycle ${cycle}`).toBe(comb);
+      expect(firstOf(next, C1)).toBe(comb ? 73 : 65);
+    }
+  });
+
+  it('collisions latch in HBLANK (only VBLANK gates them)', () => {
+    // Line start HMOVE with HMxx = 0 feeds 8 stuffed clocks: missiles reset in HBLANK draw deep in HBLANK.
+    for (const vblank of [0, 2]) {
+      const t = make();
+      t.write(NUSIZ0, 0x20); t.write(ENAM0, 2); t.write(ENAM1, 2); t.write(VBLANK, vblank);
+      wr(t, 5, RESM0, 0); t.write(RESM1, 0);
+      finishLine(t);
+      wr(t, 3, HMOVE, 0);
+      wr(t, 5, CXCLR, 0);
+      const l = finishLine(t);
+      expect(countOf(l, 0)).toBe(160);
+      expect(t.read(7, 0) & 0x40, `VBLANK ${vblank}`).toBe(vblank ? 0 : 0x40);
+    }
+  });
+
+  it('a merged stuff during the START decode shows bit 0 one clock early and twice', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80);
+    wr(t, 47, RESP0, 0); // x = 78
+    t.write(HMP0, 0xf0);
+    finishLine(t);
+    wr(t, 3, HMOVE, 0); // 7 stuffs against the comb's 8 withheld clocks: x = 79
+    wr(t, 30, HMP0, 0x90); // one stuff
+    expect(litOf(finishLine(t), C0)).toEqual([79]);
+    wr(t, 46, HMOVE, 0); // the stuff merges into the edge at hpos 145 (2 clocks before bit 0)
+    expect(litOf(finishLine(t), C0)).toEqual([78, 79]);
+    expect(litOf(finishLine(t), C0)).toEqual([79]); // visible stuffs never move an object
+  });
+
+  it('a mid-line HMOVE swallows or widens a missile dot by its column mod 4', () => {
+    for (const x of [101, 98, 95, 92]) {
+      const t = make();
+      t.write(COLUP0, C0); t.write(ENAM0, 2); t.write(HMM0, 0x70);
+      wr(t, 0, RESM0, 0);
+      runTo(t, x + 64); t.write(RESM0, 0); // dot at x
+      finishLine(t);
+      wr(t, 33, HMOVE, 0);
+      const exp = (x & 3) === 2 ? [] : (x & 3) === 3 ? [x - 1, x] : [x];
+      expect(litOf(finishLine(t), C0), `x ${x}`).toEqual(exp);
+      expect(litOf(finishLine(t), C0)).toEqual([x]);
+    }
+  });
+
+  it('savestates taken at any colour clock of a stuck HMOVE train continue identically', () => {
+    const setup = (): Tia => {
+      const t = make();
+      t.write(COLUP0, C0); t.write(GRP0, 0xb4); t.write(NUSIZ0, 0x15); t.write(ENAM0, 2);
+      t.write(COLUPF, CPF); t.write(ENABL, 2); t.write(CTRLPF, 0x10);
+      wr(t, 40, RESP0, 0); t.write(RESM0, 0); t.write(RESBL, 0);
+      t.write(HMP0, 0x70); t.write(HMM0, 0x70); t.write(HMBL, 0x70);
+      finishLine(t);
+      wr(t, 3, HMOVE, 0);
+      wr(t, 19, HMP0, 0); t.write(HMM0, 0); t.write(HMBL, 0); // jam all three latches
+      finishLine(t);
+      return t;
+    };
+    for (let k = 0; k < 228; k += 1) {
+      const a = setup();
+      for (let i = 0; i < k; i++) a.clock();
+      const w = new StateWriter();
+      a.saveState(w);
+      const b = make();
+      b.loadState(new StateReader(w.finish()));
+      for (let n = 0; n < 3; n++) expect(finishLine(b)).toEqual(finishLine(a));
+    }
   });
 });
 
@@ -579,16 +709,18 @@ describe('TIA collisions', () => {
       expect(v & 0xc0).toBe(r === reg ? bit : 0);
     }
     t.write(CXCLR, 0);
+    for (let i = 0; i < 3; i++) t.clock(); // CXCLR lands one clock after the write
     expect(t.read(reg, 0) & 0xc0).toBe(0);
   });
 
-  it('latched during VBLANK, but not during the HMOVE comb', () => {
+  // VBLANK is the only gate of the latch matrix; HBLANK and the comb are not (collision/blank-gating).
+  it('not latched during VBLANK, but latched during the HMOVE comb', () => {
     let t = setup();
     t.write(VBLANK, 2);
     objs.P0(t); objs.P1(t);
     const l = finishLine(t);
     expect(countOf(l, 0)).toBe(160);
-    expect(t.read(7, 0) & 0x80).toBe(0x80);
+    expect(t.read(7, 0) & 0x80).toBe(0);
 
     t = make();
     t.write(GRP0, 0xf0); t.write(GRP1, 0xf0);
@@ -600,8 +732,9 @@ describe('TIA collisions', () => {
     t.write(HMCLR, 0);
     runTo(t, 9);
     t.write(HMOVE, 0); // HM = 0: no net motion, comb hides pixels 0..7
-    finishLine(t);
-    expect(t.read(7, 0) & 0x80).toBe(0);
+    const hidden = finishLine(t);
+    expect(countOf(hidden.subarray(0, 8), 0)).toBe(8);
+    expect(t.read(7, 0) & 0x80).toBe(0x80);
   });
 
   it('undriven bits come from the open bus, addresses mirror', () => {

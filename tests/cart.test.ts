@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createCartridge, detectMapper } from '../src/core/cart';
+import { BankedCart, TigervisionCart } from '../src/core/cart/mappers';
 import { StateReader, StateWriter, type Cartridge, type MapperType } from '../src/core/types';
 
 /** Every bank of `bankSize` bytes holds (bank << 4) | (offset & 15), so reads identify bank and offset. */
@@ -18,6 +19,13 @@ function seqRom(size: number): Uint8Array {
 }
 function patch(rom: Uint8Array, off: number, bytes: number[]): Uint8Array {
   rom.set(bytes, off);
+  return rom;
+}
+
+/** Sets the reset vector (last 4 bytes of the image, 13 bit address in the 6507's view $1000+). */
+function vec(rom: Uint8Array, addr: number): Uint8Array {
+  rom[rom.length - 4] = addr & 0xff;
+  rom[rom.length - 3] = (addr >> 8) & 0xff;
   return rom;
 }
 
@@ -71,7 +79,9 @@ describe('CV', () => {
     c.write(0x17ff, 0xbb);
     expect(c.read(0x1000, 0x77)).toBe(0xaa);
     expect(c.read(0x13ff, 0)).toBe(0xbb);
-    expect(c.read(0x1400, 0x77)).toBe(0x77); // write port reads open bus
+    expect(c.read(0x1400, 0x77)).toBe(0x77); // write port reads open bus ...
+    expect(c.read(0x1000, 0)).toBe(0x77); // ... and the load latches it into the cell (no R/W line)
+    expect(c.peek(0x1400)).toBe(0x77);
     expect(c.read(0x1800, 0)).toBe(rom[0]);
     expect(c.read(0x1fff, 0)).toBe(rom[2047]);
     c.write(0x1800, 1);
@@ -263,6 +273,31 @@ describe('E0', () => {
   });
 });
 
+describe('FA D0 gate (optional)', () => {
+  it('switches on any access by default, only with D0=1 when gated', () => {
+    const rom = bankRom(3, 4096);
+    rom[0xff9] = 0; // bank 0 drives $00 at $1FF9
+    const open = createCartridge(rom, 'FA');
+    open.write(0x1ff9, 0);
+    expect(open.currentBank).toBe(1);
+    BankedCart.gateFaOnD0 = true;
+    try {
+      const c = createCartridge(rom, 'FA');
+      c.reset();
+      c.write(0x1ff9, 0);
+      expect(c.currentBank).toBe(2);
+      c.write(0x1ff8, 1);
+      expect(c.currentBank).toBe(0);
+      c.read(0x1ff9, 0); // the outgoing bank drives $00: gated
+      expect(c.currentBank).toBe(0);
+      c.write(0x1ff9, 1);
+      expect(c.currentBank).toBe(1);
+    } finally {
+      BankedCart.gateFaOnD0 = false;
+    }
+  });
+});
+
 describe('E7', () => {
   const rom = bankRom(8, 2048);
   it('switches ROM banks in slice 0 and keeps the last bank at $1A00', () => {
@@ -284,11 +319,14 @@ describe('E7', () => {
     c.write(0x13ff, 0x32);
     expect(c.read(0x1400, 0)).toBe(0x31);
     expect(c.read(0x17ff, 0)).toBe(0x32);
+    // a load of the write port returns the bus and latches it into the cell
     expect(c.read(0x1000, 0x66)).toBe(0x66);
+    expect(c.peek(0x1400)).toBe(0x66);
+    expect(c.read(0x1400, 0)).toBe(0x66);
     c.read(0x1fe3, 0);
     expect(c.read(0x1000, 0)).toBe(marker(3));
     c.read(0x1fe7, 0);
-    expect(c.read(0x1400, 0)).toBe(0x31);
+    expect(c.read(0x1400, 0)).toBe(0x66);
   });
   it('256 byte RAM banks at $1800: write $1800-$18FF, read $1900-$19FF', () => {
     const c = createCartridge(rom, 'E7');
@@ -303,6 +341,15 @@ describe('E7', () => {
       expect(c.read(0x19ff, 0)).toBe(0x50 + b);
     }
     roundtrip(c, createCartridge(rom, 'E7'));
+  });
+  it('a load of the 256 byte write port destroys the cell', () => {
+    const c = createCartridge(rom, 'E7');
+    c.read(0x1fe9, 0);
+    c.write(0x1800, 0x12);
+    expect(c.read(0x1800, 0xf8)).toBe(0xf8);
+    expect(c.read(0x1900, 0)).toBe(0xf8);
+    c.read(0x1fe8, 0);
+    expect(c.read(0x1900, 0)).toBe(0); // other pages untouched
   });
   it('peek has no side effects', () => {
     const c = createCartridge(rom, 'E7');
@@ -339,6 +386,41 @@ describe('3F', () => {
     c.reset();
     expect(c.currentBank).toBe(0);
   });
+  it('latches the stored value and pages on the next cartridge cycle', () => {
+    const c = createCartridge(bankRom(4, 2048), '3F');
+    c.snoop(0x3f, 2, true);
+    c.snoop(0x01, 0, true); // armed again with another value: the last one counts
+    c.snoop(0x3f, 1, true);
+    expect(c.read(0x1000, 0)).toBe(marker(1));
+    c.snoop(0x3f, 2, true);
+    c.snoop(0x80, 0, false); // RIOT cycle in between: the latch disarms
+    expect(c.read(0x1000, 0)).toBe(marker(1));
+    c.snoop(0x3f, 3, true);
+    c.write(0x1000, 0); // a write cycle with A12 high clocks it as well
+    expect(c.read(0x1000, 0)).toBe(marker(3));
+  });
+  it('decodes the TIA mirrors with A6 and A7 low, ignores reads (contested)', () => {
+    const c = createCartridge(bankRom(4, 2048), '3F');
+    c.snoop(0x13f, 2, true); // mirror $013F: the phantom-write store of a page-crossing sta
+    expect(c.read(0x1000, 0)).toBe(marker(2));
+    c.snoop(0x3f, 3, false); // a load below $40 would clock the bus residue on hardware
+    expect(c.read(0x1000, 0)).toBe(marker(2));
+    c.snoop(0x7f, 0, true); // $40-$7F mirror: never arms
+    expect(c.read(0x1000, 0)).toBe(marker(2));
+  });
+  it('optionally pages on a load below $40 like the real board (armOnRead)', () => {
+    TigervisionCart.armOnRead = true;
+    try {
+      const c = createCartridge(bankRom(4, 2048), '3F');
+      c.snoop(0x3f, 0x3f, false); // the residue on the bus is the operand $3F
+      expect(c.read(0x1000, 0)).toBe(marker(3));
+      c.snoop(0x7f, 1, false); // $40-$7F mirror never arms
+      c.snoop(0x3f, 1, true);
+      expect(c.read(0x1000, 0)).toBe(marker(1));
+    } finally {
+      TigervisionCart.armOnRead = false;
+    }
+  });
   it('supports large ROMs and save/load', () => {
     const rom = bankRom(16, 2048);
     const c = createCartridge(rom, '3F');
@@ -364,7 +446,9 @@ describe('3E', () => {
     c.write(0x17ff, 0xa2);
     expect(c.read(0x1000, 0)).toBe(0xa1);
     expect(c.read(0x13ff, 0)).toBe(0xa2);
-    expect(c.read(0x1400, 0x55)).toBe(0x55);
+    expect(c.read(0x1400, 0x55)).toBe(0x55); // load of the write port: bus residue is latched into cell 0
+    expect(c.read(0x1000, 0)).toBe(0x55);
+    c.write(0x1400, 0xa1);
     expect(c.read(0x1800, 0)).toBe(marker(3)); // fixed bank still there
     c.snoop(0x3e, 5, true);
     expect(c.read(0x1000, 0)).toBe(0);
@@ -484,13 +568,13 @@ describe('DPC', () => {
     w(c, 0x40, 5); // top = counter: flag set
     w(c, 0x50, 5);
     expect([1, 2, 3, 4, 5, 6, 7].map((fn) => c.peek(0x1000 + fn * 8))).toEqual(
-      [0b10110010, 0b10110010, 0b00101011, 0b01001101, 0b01011001, 0b01100101, 0xff]);
+      [0b10110010, 0b10110010, 0b00101011, 0b01001101, 0b01011001, 0b01100100, 0xff]);
   });
   it('music mode: 20 kHz oscillator toggles the flag; amplitude mix at $1004', () => {
     const c = createCartridge(dpcRom(), 'DPC');
     w(c, 0x45, 3); // top fetcher 5
     w(c, 0x4d, 1); // bottom
-    w(c, 0x5d, 0x10); // music mode on
+    w(c, 0x5d, 0x30); // music mode on, clocked by the oscillator
     w(c, 0x55, 0x99); // frequency reload: low counter = top
     expect(c.peek(0x1004)).toBe(0);
     c.tick(20000); // one oscillator step per call: low 3 -> 2, flag (2 > 1)
@@ -504,7 +588,7 @@ describe('DPC', () => {
     // second channel on as well: both set -> level 9
     w(c, 0x46, 3);
     w(c, 0x4e, 1);
-    w(c, 0x5e, 0x10);
+    w(c, 0x5e, 0x30);
     w(c, 0x56, 0);
     c.tick(20000); // ch5: 2 (flag), ch6: 2 (flag)
     expect(c.peek(0x1004)).toBe(0x09);
@@ -517,14 +601,14 @@ describe('DPC', () => {
     const c = createCartridge(dpcRom(), 'DPC');
     w(c, 0x45, 200);
     w(c, 0x4d, 0);
-    w(c, 0x5d, 0x10);
+    w(c, 0x5d, 0x30);
     w(c, 0x55, 0);
     for (let i = 0; i < 1193182; i++) c.tick(1193182); // one second
     // 20000 steps in a period of 201 -> low = (200 - 20000) mod 201
     const c2 = createCartridge(dpcRom(), 'DPC');
     w(c2, 0x45, 200);
     w(c2, 0x4d, 0);
-    w(c2, 0x5d, 0x10);
+    w(c2, 0x5d, 0x30);
     w(c2, 0x55, 0);
     for (let i = 0; i < 20000; i++) c2.tick(20000);
     for (let a = 0x1000; a < 0x1040; a++) expect(c.peek(a)).toBe(c2.peek(a));
@@ -536,7 +620,10 @@ describe('DPC', () => {
     w(c, 0x40, 4);
     w(c, 0x50, 100);
     w(c, 0x45, 7);
-    w(c, 0x5d, 0x10);
+    w(c, 0x5d, 0x30);
+    w(c, 0x44, 0x80);
+    w(c, 0x5c, 0x10);
+    w(c, 0x60, 0xa0);
     c.read(0x1008, 0);
     c.read(0x1000, 0);
     c.tick(1193182);
@@ -552,57 +639,216 @@ describe('DPC', () => {
   });
 });
 
+describe('DPC details', () => {
+  function dpcRom(): Uint8Array {
+    const r = new Uint8Array(10496);
+    for (let b = 0; b < 2; b++) for (let i = 0; i < 4096; i++) r[b * 4096 + i] = (i * 7 + b * 13 + 5) & 0xff;
+    for (let i = 0; i < 2048; i++) r[8192 + i] = i & 0xff;
+    return r;
+  }
+  const w = (c: Cartridge, reg: number, v: number): void => c.write(0x1000 + reg, v);
+  const f = (c: number): number => (2047 - c) & 0xff;
+
+  it('accepts 10496 byte images', () => {
+    expect(createCartridge(dpcRom()).type).toBe('DPC');
+  });
+  it('the register file answers again at $1800-$187F (A11 is not decoded)', () => {
+    const c = createCartridge(dpcRom(), 'DPC');
+    w(c, 0x50, 0x55);
+    w(c, 0x58, 0x01);
+    expect(c.read(0x1808, 0)).toBe(f(0x155));
+    expect(c.read(0x1008, 0)).toBe(f(0x154));
+    expect(c.peek(0x1808)).toBe(f(0x153));
+    w(c, 0x1840 - 0x1000 + 0x10, 0x00); // $1850 = counter low via the mirror
+    expect(c.peek(0x1008)).toBe(f(0x100));
+    expect(c.read(0x1880, 0)).toBe(c.peek(0x1880)); // ordinary ROM again
+  });
+  it('a store into the read window fires the read decoders, a load of the write window moves nothing', () => {
+    const c = createCartridge(dpcRom(), 'DPC');
+    w(c, 0x50, 0x55);
+    w(c, 0x58, 0x01);
+    expect(c.read(0x1008, 0)).toBe(f(0x155));
+    w(c, 0x08, 0x12); // counter 0x154 -> 0x153
+    expect(c.read(0x1008, 0)).toBe(f(0x153));
+    c.read(0x1048, 0);
+    c.read(0x1040, 0);
+    expect(c.read(0x1008, 0)).toBe(f(0x152));
+  });
+  it('the random number window and the music mix window move no fetcher', () => {
+    const c = createCartridge(dpcRom(), 'DPC');
+    w(c, 0x52, 0x55);
+    w(c, 0x5a, 0x01);
+    for (let r = 0; r < 8; r++) c.read(0x1000 + r, 0);
+    expect(c.read(0x100a, 0)).toBe(f(0x155));
+    expect(c.peek(0x100a)).toBe(f(0x154));
+  });
+  it('flag comparators: write time evaluation, Top write resets, set wins a tie', () => {
+    const c = createCartridge(dpcRom(), 'DPC');
+    w(c, 0x4d, 0x20); // bottom DF5
+    w(c, 0x45, 0x60); // top (flag reset)
+    w(c, 0x55, 0x60); // low == top, no read: the comparator latches the flag
+    w(c, 0x55, 0x40); // between top and bottom: flag stays
+    expect(c.peek(0x103d)).toBe(0xff);
+    w(c, 0x45, 0x70); // write to top resets
+    expect(c.peek(0x103d)).toBe(0);
+    w(c, 0x45, 0x40); // top == low: the satisfied comparator wins again
+    expect(c.peek(0x103d)).toBe(0xff);
+    w(c, 0x4d, 0x40); // top == bottom == low: set wins
+    expect(c.read(0x103d, 0)).toBe(0xff);
+  });
+  it('shift windows fill with zero instead of rotating', () => {
+    const rom = dpcRom();
+    rom[8192 + 2047 - 0x89] = 0x81;
+    const c = createCartridge(rom, 'DPC');
+    w(c, 0x40, 0x89);
+    w(c, 0x50, 0x89);
+    expect(c.peek(0x1028)).toBe(0x40);
+    expect(c.peek(0x1030)).toBe(0x02);
+  });
+  it('music mode clocked by the read strobe (D5=0) counts down on reads and reloads Top', () => {
+    const c = createCartridge(dpcRom(), 'DPC');
+    w(c, 0x5d, 0x10);
+    w(c, 0x45, 5);
+    w(c, 0x4d, 2);
+    w(c, 0x55, 0xc0); // loads Top, not the value
+    const seq: number[] = [];
+    for (let i = 0; i < 12; i++) seq.push(c.read(0x103d, 0));
+    expect(seq).toEqual([255, 255, 255, 0, 0, 0, 255, 255, 255, 0, 0, 0]);
+    // the oscillator does not move it
+    c.tick(1193182);
+    expect(c.read(0x103d, 0)).toBe(255);
+    expect(c.peek(0x1004) & 15).toBe(4);
+  });
+  it('draw line: DF4 top is added into a latch, the carry gates MOVAMT into the high nibble', () => {
+    const c = createCartridge(dpcRom(), 'DPC');
+    w(c, 0x60, 0xf0);
+    w(c, 0x5c, 0x10);
+    w(c, 0x44, 0x80);
+    w(c, 0x54, 0x80); // seed
+    const seq = [0x1004, 0x1006, 0x1004, 0x1006, 0x1005].map((a) => c.read(a, 0));
+    expect(seq).toEqual([0xf0, 0xf0, 0x00, 0x00, 0xf0]);
+    w(c, 0x5c, 0x00); // disabled
+    w(c, 0x54, 0xc0);
+    expect(c.read(0x1004, 0)).toBe(0);
+    roundtrip(c, createCartridge(dpcRom(), 'DPC'));
+  });
+});
+
 describe('detectMapper', () => {
   it('detects plain sizes', () => {
     expect(detectMapper(seqRom(2048))).toBe('2K');
     expect(detectMapper(seqRom(1024))).toBe('2K');
     expect(detectMapper(seqRom(4096))).toBe('4K');
   });
-  it('detects CV by RAM port accesses', () => {
+  it('detects CV by its RAM clearing code, not by accesses that merely look like RAM ports', () => {
     const rom = seqRom(2048);
-    patch(rom, 0x100, [0x8d, 0x00, 0x14, 0xad, 0x00, 0x10]); // STA $1400, LDA $1000
+    patch(rom, 0x100, [0x99, 0x00, 0xf4]); // STA $F400,Y
     expect(detectMapper(rom)).toBe('CV');
+    const game = seqRom(4096);
+    patch(game, 0x100, [0x8d, 0x00, 0x14, 0xbd, 0x00, 0xf0]); // data that looks like port accesses
+    expect(detectMapper(game)).toBe('4K');
   });
   it('detects F8, F6, F4 and the Superchip variants', () => {
     expect(detectMapper(patch(seqRom(8192), 0x300, [0xad, 0xf8, 0xff]))).toBe('F8');
     expect(detectMapper(patch(seqRom(16384), 0x300, [0xad, 0xf6, 0xff]))).toBe('F6');
     expect(detectMapper(patch(seqRom(32768), 0x300, [0xad, 0xf4, 0xff]))).toBe('F4');
-    const sc = (size: number, hot: number): Uint8Array => {
+    const sc = (size: number, hot: number, store = true): Uint8Array => {
       const r = seqRom(size);
       for (let b = 0; b < size / 4096; b++) r.fill(0, b * 4096, b * 4096 + 256);
-      return patch(r, 0x300, [0xad, hot, 0xff]);
+      patch(r, 0x300, [0xad, hot, 0xff]);
+      return store ? patch(r, 0x310, [0x9d, 0x00, 0xf0]) : r; // STA $F000,X into the write port
     };
     expect(detectMapper(sc(8192, 0xf8))).toBe('F8SC');
     expect(detectMapper(sc(16384, 0xf6))).toBe('F6SC');
     expect(detectMapper(sc(32768, 0xf4))).toBe('F4SC');
+    // padding at the start of every bank alone is not enough: the code must store into the RAM
+    expect(detectMapper(sc(8192, 0xf8, false))).toBe('F8');
+    expect(detectMapper(sc(32768, 0xf4, false))).toBe('F4');
     // duplicated 128 byte halves count as well
     const dup = seqRom(8192);
     for (let b = 0; b < 2; b++) dup.copyWithin(b * 4096 + 128, b * 4096, b * 4096 + 128);
-    patch(dup, 0x300, [0xad, 0xf9, 0xff]);
+    patch(dup, 0x300, [0xad, 0xf9, 0xff, 0x8d, 0x10, 0xf0]);
     expect(detectMapper(dup)).toBe('F8SC');
   });
   it('detects FA, DPC', () => {
     expect(detectMapper(seqRom(12288))).toBe('FA');
     expect(detectMapper(seqRom(10240))).toBe('DPC');
     expect(detectMapper(seqRom(10495))).toBe('DPC');
+    expect(detectMapper(seqRom(10496))).toBe('DPC');
+    expect(() => detectMapper(seqRom(10497))).toThrow(/Größe/);
   });
-  it('detects E0, E7, UA, FE', () => {
-    expect(detectMapper(patch(seqRom(8192), 0x300, [0x8d, 0xe0, 0x1f]))).toBe('E0');
-    expect(detectMapper(patch(seqRom(8192), 0x300, [0xad, 0xf3, 0xbf]))).toBe('E0');
-    expect(detectMapper(patch(seqRom(16384), 0x300, [0xad, 0xe5, 0xff]))).toBe('E7');
+  it('detects E0, E7, UA, FE by signature, without hotspots of the common mapper', () => {
+    expect(detectMapper(vec(patch(seqRom(8192), 0x300, [0x8d, 0xe0, 0x1f]), 0x1c00))).toBe('E0');
+    expect(detectMapper(vec(patch(seqRom(8192), 0x300, [0xad, 0xf3, 0xbf]), 0x1fe0))).toBe('E0');
+    expect(detectMapper(vec(patch(seqRom(16384), 0x300, [0xad, 0xe5, 0xff]), 0x1a00))).toBe('E7');
     expect(detectMapper(patch(seqRom(8192), 0x300, [0x8d, 0x40, 0x02]))).toBe('UA');
     const fe = seqRom(8192);
-    patch(fe, 0x300, [0x20, 0x00, 0xd0, 0xea, 0x20, 0x34, 0xd2]);
+    patch(fe, 0x300, [0x20, 0x00, 0xd0, 0xc6, 0xc5]);
     expect(detectMapper(fe)).toBe('FE');
   });
+  it('loose evidence does not select a rare mapper', () => {
+    // E0/E7 signature but the reset vector is not in the fixed part of the cartridge
+    expect(detectMapper(vec(patch(seqRom(8192), 0x300, [0x8d, 0xe0, 0x1f]), 0x1000))).toBe('F8');
+    expect(detectMapper(vec(patch(seqRom(16384), 0x300, [0xad, 0xe5, 0xff]), 0x1000))).toBe('F6');
+    // accesses to $1FE0-$1FF7 / $0220 / many JSR $Dxxx are no longer enough
+    expect(detectMapper(patch(seqRom(8192), 0x300, [0x8d, 0xe3, 0x1f]))).toBe('F8');
+    expect(detectMapper(patch(seqRom(8192), 0x300, [0x8d, 0x20, 0x02]))).toBe('F8');
+    const jsrs = seqRom(8192);
+    for (let i = 0; i < 6; i++) patch(jsrs, 0x300 + i * 8, [0x20, 0x10, 0xd0 + i]);
+    expect(detectMapper(jsrs)).toBe('F8');
+    expect(detectMapper(patch(seqRom(16384), 0x300, [0x8d, 0xe3, 0xff]))).toBe('F6');
+    // a hotspot access of the common mapper wins over any signature
+    expect(detectMapper(vec(patch(seqRom(8192), 0x300, [0xad, 0xf8, 0xff, 0x8d, 0xe0, 0x1f]), 0x1c00))).toBe('F8');
+    expect(detectMapper(vec(patch(seqRom(16384), 0x300, [0xad, 0xf7, 0xff, 0xad, 0xe5, 0xff]), 0x1a00))).toBe('F6');
+    // ... except the 5 byte FE sequences, which a harmless BIT $1FF8 does not outvote
+    const fe = patch(seqRom(8192), 0x300, [0x20, 0x00, 0xd0, 0xc6, 0xc5]);
+    expect(detectMapper(patch(fe, 0x400, [0x2c, 0xf8, 0x1f]))).toBe('FE');
+    // a smaller game in a bigger file
+    const dup = seqRom(4096);
+    const twice = new Uint8Array(8192);
+    twice.set(dup);
+    twice.set(dup, 4096);
+    patch(twice, 0x300, [0x8d, 0xe0, 0x1f, 0x85, 0x3f, 0x85, 0x3f]);
+    twice.set(twice.subarray(0, 4096), 4096);
+    expect(detectMapper(twice)).toBe('F8');
+  });
   it('detects 3F and 3E', () => {
-    expect(detectMapper(patch(seqRom(8192), 0x300, [0xa9, 0x01, 0x85, 0x3f]))).toBe('3F');
-    expect(detectMapper(patch(seqRom(16384), 0x300, [0x85, 0x3f]))).toBe('3F');
-    expect(detectMapper(patch(seqRom(32768), 0x300, [0x85, 0x3f]))).toBe('3F');
-    expect(detectMapper(patch(seqRom(8192), 0x300, [0x85, 0x3e, 0x85, 0x3f]))).toBe('3E');
-    expect(detectMapper(seqRom(65536))).toBe('3F');
-    expect(detectMapper(patch(seqRom(131072), 0x300, [0x85, 0x3e]))).toBe('3E');
-    expect(detectMapper(patch(seqRom(6 * 2048 + 4096), 0x300, [0x85, 0x3f]))).toBe('3F');
+    const t = (rom: Uint8Array, bytes: number[]): Uint8Array => vec(patch(rom, 0x300, bytes), 0x1800);
+    expect(detectMapper(t(seqRom(8192), [0xa9, 0x01, 0x85, 0x3f, 0x85, 0x3f]))).toBe('3F');
+    expect(detectMapper(t(seqRom(16384), [0x85, 0x3f, 0x86, 0x3f]))).toBe('3F');
+    expect(detectMapper(t(seqRom(32768), [0x85, 0x3f, 0x84, 0x3f]))).toBe('3F');
+    expect(detectMapper(t(seqRom(8192), [0x85, 0x3e, 0x85, 0x3f]))).toBe('3E');
+    expect(detectMapper(t(seqRom(65536), [0x85, 0x3f, 0x85, 0x3f]))).toBe('3F');
+    expect(detectMapper(t(seqRom(131072), [0x85, 0x3e, 0x85, 0x3f]))).toBe('3E');
+    expect(detectMapper(t(seqRom(6 * 2048 + 4096), [0x85, 0x3f, 0x8d, 0x3f, 0x00]))).toBe('3F');
+    // a single coincidental store, a missing fixed-bank reset vector or hotspot accesses are not enough
+    expect(detectMapper(t(seqRom(8192), [0x85, 0x3f]))).toBe('F8');
+    expect(detectMapper(vec(patch(seqRom(8192), 0x300, [0x85, 0x3f, 0x85, 0x3f]), 0x1000))).toBe('F8');
+    expect(detectMapper(t(seqRom(8192), [0x85, 0x3f, 0x85, 0x3f, 0xad, 0xf8, 0xff]))).toBe('F8');
+    expect(detectMapper(t(seqRom(32768), [0x85, 0x3f, 0x85, 0x3f, 0xad, 0xf5, 0xff]))).toBe('F4');
+    expect(detectMapper(t(seqRom(16384), [0x85, 0x3f, 0x85, 0x3f, 0xad, 0xf6, 0xff]))).toBe('F6');
+  });
+  it('large images without Tigervision stores are refused instead of guessed', () => {
+    expect(() => detectMapper(seqRom(65536))).toThrow(/kein unterstützter Mapper/);
+    expect(() => detectMapper(seqRom(131072))).toThrow(/von Hand/);
+    expect(createCartridge(seqRom(65536), '3F').type).toBe('3F');
+  });
+  it('names formats that are recognised but unsupported', () => {
+    const tag = (size: number, off: number, text: string): Uint8Array =>
+      patch(seqRom(size), off, [...text].map((c) => c.charCodeAt(0)));
+    expect(() => detectMapper(tag(8192, 0x500, 'TJ3E'))).toThrow(/3E\+.*nicht unterstützt/);
+    expect(() => detectMapper(tag(65536, 65536 - 8, 'EFEF'))).toThrow(/Mapper EF/);
+    expect(() => detectMapper(tag(131072, 0xff8, 'DFSC'))).toThrow(/Mapper DF/);
+    expect(() => detectMapper(tag(131072, 131072 - 8, 'DFDF'))).toThrow(/Mapper DF/);
+    expect(() => detectMapper(tag(262144, 262144 - 8, 'BFBF'))).toThrow(/Mapper BF/);
+    expect(() => detectMapper(tag(32768, 0x1234, 'DPC+'))).toThrow(/DPC\+/);
+    expect(() => detectMapper(patch(seqRom(65536), 0x400, [0x8d, 0xf0, 0xff]))).toThrow(/Mapper F0/);
+    expect(() => detectMapper(patch(seqRom(16384), 0x400, [0xad, 0xf1, 0xff, 0x60]))).toThrow(/JANE/);
+    // the same bytes in an ordinary game size or a manual choice are not touched
+    expect(detectMapper(tag(4096, 0x500, 'TJ3E'))).toBe('4K');
+    expect(createCartridge(tag(8192, 0x500, 'TJ3E'), 'F8').type).toBe('F8');
+    expect(detectMapper(patch(seqRom(8192), 0x400, [0x8d, 0xf0, 0xff]))).toBe('F8');
+    expect(detectMapper(patch(seqRom(16384), 0x400, [0xad, 0xf1, 0xff]))).toBe('F6');
   });
   it('F8 with hotspots wins over coincidental signatures', () => {
     const rom = patch(seqRom(8192), 0x300, [0xad, 0xf8, 0xff, 0x85, 0x3f]);

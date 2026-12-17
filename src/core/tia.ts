@@ -7,13 +7,34 @@
  * A CPU write that completes at CPU cycle C of a line arrives before colour clock 3C runs.
  * Register effects are delayed by their hardware delay through a small time wheel
  * (no allocation per clock). See docs/ARCHITECTURE.md for the integration contract.
+ *
+ * Objects (tia/objects.ts) advance on motion clock edges: one per colour clock from hpos
+ * `release - 1` to 226 (release = 68, or 76 on an HMOVE comb line), sampled before the edge.
+ * An object without a scan and without a pending START is dark until its next START decode; it
+ * sleeps (its counter is caught up from the edge count `ec`) until then, or until anything else
+ * touches it (writes, HMOVE stuffing, debugger, savestate).
+ *
+ * HMOVE: the strobe latches SEC, which shifts through the line's two-phase clock (H@2 at
+ * hpos = 3 mod 4, H@1 at 1 mod 4) and after S -> H@2 -> H@1 -> H@2 arms the five "more movement"
+ * latches and loads the ripple counter with 15. Every H@2 decrements the ripple counter (it rests
+ * at %1111 when exhausted) and captures the HMxx registers; every H@1 compares the capture
+ * (nibble with the low three bits inverted) against the ripple counter, clears matching latches
+ * and stuffs one extra edge into every object whose latch is still set. A rewrite to a value the
+ * counter has already passed never matches, so the stuffing goes on in every line (Cosmic Ark)
+ * until HMxx is set to $8x (which matches the resting counter) or HMOVE runs again.
+ * The same strobe arms the comb 3 clocks later; the RHB decode at hpos 64 samples it, the line
+ * end clears it, so a strobe in the last clocks of a line combs the next line.
+ *
+ * Collisions latch on every clock, HBLANK and comb included (the playfield is dark there); only
+ * VBLANK gates the latch matrix. The model follows the hardware-verified missingno-vcs-tests and
+ * the MIT-licensed missingno core that was aligned with them.
  */
 import {
   LINE_PIXELS, MAX_LINES,
   type InputState, type StateReader, type StateWriter, type Stateful, type VideoFrame,
 } from './types';
 import { AudioChannel, AudioOutput, MIX_TABLE } from './tia/audio';
-import { Ball, Missile, Player } from './tia/objects';
+import { Bar, edgesToDecode, Player } from './tia/objects';
 import { objectPosition, READ_REG_NAMES, WRITE_REG_NAMES, type TiaDebug } from './tia/debug';
 
 export type { TiaDebug } from './tia/debug';
@@ -33,13 +54,19 @@ const HMOVE = 0x2a, HMCLR = 0x2b, CXCLR = 0x2c;
 /** Colour clocks between a write and its effect (0 = immediate). */
 const DELAY = new Uint8Array(64);
 DELAY[VBLANK] = 1;
+DELAY[NUSIZ0] = DELAY[NUSIZ1] = 1;
+DELAY[CTRLPF] = 1;
 DELAY[REFP0] = DELAY[REFP1] = 1;
 DELAY[PF0] = DELAY[PF1] = DELAY[PF2] = 2;
+DELAY[RESP0] = DELAY[RESP1] = DELAY[RESM0] = DELAY[RESM1] = DELAY[RESBL] = 1;
 DELAY[GRP0] = DELAY[GRP1] = 1;
 DELAY[ENAM0] = DELAY[ENAM1] = DELAY[ENABL] = 1;
-DELAY[HMP0] = DELAY[HMP1] = DELAY[HMM0] = DELAY[HMM1] = DELAY[HMBL] = 2;
-DELAY[HMCLR] = 2;
-DELAY[HMOVE] = 6;
+DELAY[HMP0] = DELAY[HMP1] = DELAY[HMM0] = DELAY[HMM1] = DELAY[HMBL] = 1;
+DELAY[VDELP0] = DELAY[VDELP1] = DELAY[VDELBL] = 1;
+DELAY[RESMP0] = DELAY[RESMP1] = 1;
+DELAY[HMCLR] = 1;
+DELAY[CXCLR] = 1;
+DELAY[AUDC0] = DELAY[AUDC1] = DELAY[AUDF0] = DELAY[AUDF1] = DELAY[AUDV0] = DELAY[AUDV1] = 1;
 
 // Object bits in the per-pixel mask
 const B_P0 = 1, B_M0 = 2, B_P1 = 4, B_M1 = 8, B_BL = 16, B_PF = 32;
@@ -109,7 +136,14 @@ const PADDLE_MAX_CLOCKS = 380 * 228;
 
 const FRAME_BYTES = LINE_PIXELS * MAX_LINES;
 const QUEUE_SLOTS = 8;
-const QUEUE_DEPTH = 4;
+const QUEUE_DEPTH = 8;
+
+/** HMOVE SEC decode stages (see the file comment). */
+const ARM_IDLE = 0, ARM_SET = 1, ARM_SAMPLED = 2, ARM_CLOCKED = 3;
+/** Clocks from the HMOVE strobe to the armed comb latch. */
+const COMB_DECODE = 3;
+/** HBLANK release: first visible pixel without / with the HMOVE comb. */
+const RELEASE = 68, RELEASE_COMB = 76;
 
 export class Tia implements Stateful {
   readonly audio = new AudioOutput();
@@ -149,20 +183,42 @@ export class Tia implements Stateful {
 
   private readonly p0 = new Player();
   private readonly p1 = new Player();
-  private readonly m0 = new Missile();
-  private readonly m1 = new Missile();
-  private readonly bl = new Ball();
+  private readonly m0 = new Bar(false);
+  private readonly m1 = new Bar(false);
+  private readonly bl = new Bar(true);
 
-  /** HMOVE comparator values per object [P0, P1, M0, M1, BL]: (HMxx >> 4) ^ 8. */
+  // HMOVE (object order P0, P1, M0, M1, BL)
+  /** Comparator values (HMxx >> 4) ^ 7 as written / as captured at the last H@2. */
   private readonly hm = new Uint8Array(5);
-  /** Objects still receiving HMOVE pulses (bit i = object i of `hm`). */
+  private readonly hmCap = new Uint8Array(5);
+  /** `hm` differs from `hmCap`. */
+  private hmDirty = false;
+  /** SEC decode stage and whether the strobe was written before the current clock. */
+  private armStage = ARM_IDLE;
+  private justStrobed = false;
+  /** Ripple counter 15..0; -1 = exhausted (compares as 15). */
+  private ripple = -1;
+  /** "More movement" latches (bit i = object i). */
   private moving = 0;
-  /** HMOVE pulse counter 0..15; 16 = finished, the comparators then see 0 until the next HMOVE. */
-  private hmCounter = 0;
-  /** Set by the HMOVE strobe, cleared at the end of the line; extends HBLANK when set at hpos 68. */
-  private hmoveLatch = false;
-  /** HBLANK of the current line is extended to hpos 75. */
-  private extBlank = false;
+  /** Stuffs merged into this clock's edge / edges subsumed by a stretched pulse. */
+  private mergeMask = 0;
+  private subMask = 0;
+  /** Comb decode countdown (-1 = idle) and the armed comb latch. */
+  private combPending = -1;
+  private combArmed = false;
+  /** HBLANK release of the current line (RELEASE or RELEASE_COMB), chosen at hpos 64. */
+  private release = RELEASE;
+  /** Anything of the HMOVE machinery needs per clock work. */
+  private motionBusy = false;
+
+  /** Regular motion clock edges so far. */
+  private ec = 0;
+  /** Objects ticked on every edge (bit i = object i); the others sleep. */
+  private awake = 31;
+  /** Per object: edge count its counter is valid at / edge at which it must tick again. */
+  private readonly syncEc = new Float64Array(5);
+  private readonly wakeAt = new Float64Array(5);
+  private wakeMin = Infinity;
 
   private cx = 0;
 
@@ -207,7 +263,11 @@ export class Tia implements Stateful {
     this.colors.fill(0); this.ctrlpf = 0; this.prioMode = 0;
     this.pf = 0; this.pfRegs.fill(0); this.pfBit = 0; this.pfRefl = false;
     this.p0.reset(); this.p1.reset(); this.m0.reset(); this.m1.reset(); this.bl.reset();
-    this.hm.fill(8); this.moving = 0; this.hmCounter = 0; this.hmoveLatch = false; this.extBlank = false;
+    this.hm.fill(7); this.hmCap.fill(7); this.hmDirty = false;
+    this.armStage = ARM_IDLE; this.justStrobed = false; this.ripple = -1; this.moving = 0;
+    this.mergeMask = 0; this.subMask = 0;
+    this.combPending = -1; this.combArmed = false; this.release = RELEASE; this.motionBusy = false;
+    this.resetSleep();
     this.cx = 0;
     this.latchMode = false; this.fireLatch0 = this.fireLatch1 = true; this.dump = false; this.dumpRelease = 0;
     this.qCount.fill(0); this.qSlot = 0;
@@ -222,22 +282,25 @@ export class Tia implements Stateful {
     const slot = this.qSlot;
     if (this.qCount[slot] !== 0) this.runQueue(slot);
     this.qSlot = (slot + 1) & (QUEUE_SLOTS - 1);
-    this.clk++;
+    const clk = ++this.clk;
     const h = this.hp;
+    if (this.motionBusy) this.motionStep(h, clk);
     if (h >= 68) {
-      if (h === 68) this.extBlank = this.hmoveLatch;
-      const blank = h < 76 && this.extBlank;
-      if (this.moving !== 0 && (h & 3) === 0) this.hmoveTick(blank);
-      if (blank) this.blankPixel(h - 68);
-      else this.visiblePixel(h - 68);
+      const release = this.release;
+      if (h >= release) this.visiblePixel(h - 68);
+      else this.combPixel(h - 68);
+      if (h >= release - 1 && h !== 227) this.edge(clk);
       if (h === 81) { this.a0.phase0(); this.a1.phase0(); }
       else if (h === 149) this.audioPhase1();
-      if (h === 227) { this.endLine(); return; }
+      else if (h === 227) { this.endLine(); return; }
     } else {
       if (h === 0 && this.rdyPending) { this.rdyFlag = true; this.rdyPending = false; }
-      if (this.moving !== 0 && (h & 3) === 0) this.hmoveTick(true);
-      if (h === 9) { this.a0.phase0(); this.a1.phase0(); }
+      // Collisions are latched in HBLANK too: objects keep their (frozen or stuffed) state.
+      if (!this.vblank && this.objectsActive()) this.cx |= COLLISION[this.objectMask()];
+      if (h === 67) { if (this.release === RELEASE) this.edge(clk); }
+      else if (h === 9) { this.a0.phase0(); this.a1.phase0(); }
       else if (h === 37) this.audioPhase1();
+      else if (h === 64) this.release = this.combArmed ? RELEASE_COMB : RELEASE;
     }
     this.hp = h + 1;
   }
@@ -246,6 +309,162 @@ export class Tia implements Stateful {
     this.a0.phase1();
     this.a1.phase1();
     this.audio.push(MIX_TABLE[this.a0.level + this.a1.level]);
+  }
+
+  /** One regular motion clock edge for all objects. */
+  private edge(clk: number): void {
+    const ec = ++this.ec;
+    if (ec >= this.wakeMin) this.wake(ec);
+    const a = this.awake;
+    if ((this.mergeMask | this.subMask) !== 0) { this.edgeMerged(clk, a); return; }
+    if (a === 0) return;
+    if ((a & 1) !== 0 && this.p0.tick(clk)) this.sleep(0, this.p0.c, this.p0.copies);
+    if ((a & 2) !== 0 && this.p1.tick(clk)) this.sleep(1, this.p1.c, this.p1.copies);
+    if ((a & 4) !== 0 && this.m0.tick(clk)) this.sleep(2, this.m0.c, this.m0.copies);
+    if ((a & 8) !== 0 && this.m1.tick(clk)) this.sleep(3, this.m1.c, this.m1.copies);
+    if ((a & 16) !== 0 && this.bl.tick(clk)) this.sleep(4, this.bl.c, 0);
+  }
+
+  // --- Sleeping objects --------------------------------------------------------------------
+
+  private sleep(i: number, c: number, copies: number): void {
+    this.awake &= ~(1 << i);
+    this.syncEc[i] = this.ec;
+    const w = this.ec + edgesToDecode(c, copies);
+    this.wakeAt[i] = w;
+    if (w < this.wakeMin) this.wakeMin = w;
+  }
+
+  /** Wakes the objects due at edge `ec` (they tick on it). */
+  private wake(ec: number): void {
+    let min = Infinity;
+    for (let i = 0; i < 5; i++) {
+      if ((this.awake & (1 << i)) !== 0) continue;
+      if (this.wakeAt[i] <= ec) this.wakeOne(i, ec - 1);
+      else if (this.wakeAt[i] < min) min = this.wakeAt[i];
+    }
+    this.wakeMin = min;
+  }
+
+  /** Catches object i up to edge count `to` and keeps it awake. */
+  private wakeOne(i: number, to: number = this.ec): void {
+    const bit = 1 << i;
+    if ((this.awake & bit) !== 0) return;
+    const o = i === 0 ? this.p0 : i === 1 ? this.p1 : i === 2 ? this.m0 : i === 3 ? this.m1 : this.bl;
+    o.c = (o.c + (to - this.syncEc[i])) % 160;
+    this.awake |= bit;
+  }
+
+  private wakeAll(): void {
+    for (let i = 0; i < 5; i++) this.wakeOne(i);
+    this.wakeMin = Infinity;
+  }
+
+  private resetSleep(): void {
+    this.ec = 0; this.awake = 31; this.wakeMin = Infinity;
+    this.syncEc.fill(0); this.wakeAt.fill(0);
+  }
+
+  /**
+   * Edge with merged stuffs (second advance after the regular one) or subsumed edges. Objects
+   * with a merge or subsume bit are awake (stuff() wakes every moving object).
+   */
+  private edgeMerged(clk: number, a: number): void {
+    const merge = this.mergeMask;
+    let sub = this.subMask;
+    const sp = merge | sub;
+    if ((sp & 1) !== 0) {
+      if ((sub & 1) !== 0) sub &= ~1; else this.p0.tick(clk);
+      if ((merge & 1) !== 0) { this.p0.tick(clk); sub |= 1; }
+    } else if ((a & 1) !== 0 && this.p0.tick(clk)) this.sleep(0, this.p0.c, this.p0.copies);
+    if ((sp & 2) !== 0) {
+      if ((sub & 2) !== 0) sub &= ~2; else this.p1.tick(clk);
+      if ((merge & 2) !== 0) { this.p1.tick(clk); sub |= 2; }
+    } else if ((a & 2) !== 0 && this.p1.tick(clk)) this.sleep(1, this.p1.c, this.p1.copies);
+    if ((sp & 4) !== 0) {
+      if ((sub & 4) !== 0) sub &= ~4; else this.m0.tick(clk);
+      if ((merge & 4) !== 0) { this.m0.tick(clk); sub |= 4; }
+    } else if ((a & 4) !== 0 && this.m0.tick(clk)) this.sleep(2, this.m0.c, this.m0.copies);
+    if ((sp & 8) !== 0) {
+      if ((sub & 8) !== 0) sub &= ~8; else this.m1.tick(clk);
+      if ((merge & 8) !== 0) { this.m1.tick(clk); sub |= 8; }
+    } else if ((a & 8) !== 0 && this.m1.tick(clk)) this.sleep(3, this.m1.c, this.m1.copies);
+    if ((sp & 16) !== 0) {
+      if ((sub & 16) !== 0) sub &= ~16; else this.bl.tick(clk);
+      if ((merge & 16) !== 0) { this.bl.tick(clk); sub |= 16; }
+    } else if ((a & 16) !== 0 && this.bl.tick(clk)) this.sleep(4, this.bl.c, 0);
+    this.subMask = sub;
+    this.mergeMask = 0;
+  }
+
+  /** HMOVE machinery for one clock (only while `motionBusy`). */
+  private motionStep(h: number, clk: number): void {
+    if (this.combPending >= 0) {
+      if (this.combPending === 0) { this.combPending = -1; this.combArmed = true; }
+      else this.combPending--;
+    }
+    const phase = h & 3;
+    if (phase === 3 && this.hmDirty) { this.hmCap.set(this.hm); this.hmDirty = false; }
+    const strobed = this.justStrobed;
+    this.justStrobed = false;
+    const stage = this.armStage;
+    if (stage === ARM_SET && phase === 3 && !strobed) { this.armStage = ARM_SAMPLED; return; }
+    if (stage === ARM_SAMPLED && phase === 1) { this.armStage = ARM_CLOCKED; return; }
+    if (stage === ARM_CLOCKED && phase === 3) {
+      this.armStage = ARM_IDLE;
+      this.moving = 31;
+      this.ripple = 15;
+      return;
+    }
+    if (phase === 3) {
+      if (this.ripple >= 0) this.ripple--;
+      this.updateMotionBusy();
+      return;
+    }
+    if (phase === 1 && this.moving !== 0) this.stuff(h, clk);
+  }
+
+  private updateMotionBusy(): void {
+    this.motionBusy = this.armStage !== ARM_IDLE || this.moving !== 0 || this.ripple >= 0
+      || this.combPending >= 0 || this.hmDirty;
+  }
+
+  /** H@1: clear latches whose comparator matches, stuff an edge into the others. */
+  private stuff(h: number, clk: number): void {
+    let mv = this.moving;
+    if ((this.awake & mv) !== mv) for (let i = 0; i < 5; i++) if ((mv & (1 << i)) !== 0) this.wakeOne(i);
+    const r = this.ripple < 0 ? 15 : this.ripple;
+    const merged = h >= this.release - 1 && h !== 227;
+    const cap = this.hmCap;
+    let merge = this.mergeMask;
+    if (mv & 1) {
+      if (cap[0] === r) mv &= ~1;
+      else if (!merged) this.p0.tick(clk);
+      else if (this.p0.mergeFires() && !this.p0.mergeBlocked()) merge |= 1;
+    }
+    if (mv & 2) {
+      if (cap[1] === r) mv &= ~2;
+      else if (!merged) this.p1.tick(clk);
+      else if (this.p1.mergeFires() && !this.p1.mergeBlocked()) merge |= 2;
+    }
+    if (mv & 4) {
+      if (cap[2] === r) mv &= ~4;
+      else if (!merged) this.m0.tick(clk);
+      else if (this.m0.mergeFires()) merge |= 4;
+    }
+    if (mv & 8) {
+      if (cap[3] === r) mv &= ~8;
+      else if (!merged) this.m1.tick(clk);
+      else if (this.m1.mergeFires()) merge |= 8;
+    }
+    if (mv & 16) {
+      if (cap[4] === r) mv &= ~16;
+      else if (!merged) this.bl.tick(clk);
+      else if (this.bl.mergeFires()) merge |= 16;
+    }
+    this.moving = mv;
+    this.mergeMask = merge;
+    if (mv === 0) this.updateMotionBusy();
   }
 
   private latchPf(x: number): void {
@@ -258,59 +477,36 @@ export class Tia implements Stateful {
     }
   }
 
-  private blankPixel(x: number): void {
+  private objectsActive(): boolean {
+    return this.p0.lead >= 0 || this.p1.lead >= 0 || this.m0.left !== 0 || this.m1.left !== 0 || this.bl.left !== 0;
+  }
+
+  private objectMask(): number {
+    return this.p0.pixel() | (this.p1.pixel() << 2)
+      | (this.m0.pixel() << 1) | (this.m1.pixel() << 3) | (this.bl.pixel() << 4);
+  }
+
+  /** A visible column hidden by the HMOVE comb: blank output, objects still collide. */
+  private combPixel(x: number): void {
     if ((x & 3) === 0) this.latchPf(x);
     this.pixels[this.rowBase + x] = 0;
+    if (!this.vblank && this.objectsActive()) this.cx |= COLLISION[this.objectMask()];
   }
 
   private visiblePixel(x: number): void {
     if ((x & 3) === 0) this.latchPf(x);
-    const mv = this.moving;
-    const phase = x & 3; // equals hpos & 3
-    const m = this.p0.pixel() | (this.p1.pixel() << 2) | (this.pfBit << 5)
-      | ((mv & 4 ? this.m0.pixelPulsed(phase) : this.m0.pixel()) << 1)
-      | ((mv & 8 ? this.m1.pixelPulsed(phase) : this.m1.pixel()) << 3)
-      | ((mv & 16 ? this.bl.pixelPulsed(phase) : this.bl.pixel()) << 4);
-    this.cx |= COLLISION[m];
+    const m = this.awake === 0 ? this.pfBit << 5 : (this.pfBit << 5) | this.p0.pixel() | (this.p1.pixel() << 2)
+      | (this.m0.pixel() << 1) | (this.m1.pixel() << 3) | (this.bl.pixel() << 4);
+    if (!this.vblank) this.cx |= COLLISION[m];
     this.pixels[this.rowBase + x] = this.blankOut
       ? 0
       : this.colors[PRIORITY[m | this.prioMode | (x >= 80 ? PRIO_RIGHT : 0)]];
-    if (mv & 4) this.m0.motionPulsed(phase); else this.m0.motion();
-    if (mv & 8) this.m1.motionPulsed(phase); else this.m1.motion();
-    if (mv & 16) this.bl.motionPulsed(phase); else this.bl.motion();
-    if (this.p0.motion() && this.m0.resmp) this.m0.c = 4;
-    if (this.p1.motion() && this.m1.resmp) this.m1.c = 4;
-  }
-
-  /**
-   * One HMOVE pulse slot (every 4 colour clocks while pulses are pending). An object stops when its
-   * HMxx comparator matches the counter. The counter runs through once and then rests, so a value
-   * changed to one that has already passed never matches: the object keeps getting 17 extra clocks
-   * in every HBLANK until HMxx is set to the resting value ($8x) or HMOVE is strobed again.
-   */
-  private hmoveTick(blank: boolean): void {
-    const ctr = this.hmCounter & 15;
-    const hm = this.hm;
-    let mv = this.moving;
-    // Missiles before players so a RESMP reset triggered by a player pulse wins.
-    if (mv & 4) { if (hm[2] === ctr) mv &= ~4; else if (blank) this.m0.motion(); }
-    if (mv & 8) { if (hm[3] === ctr) mv &= ~8; else if (blank) this.m1.motion(); }
-    if (mv & 16) { if (hm[4] === ctr) mv &= ~16; else if (blank) this.bl.motion(); }
-    if (mv & 1) {
-      if (hm[0] === ctr) mv &= ~1;
-      else if (blank && this.p0.motion() && this.m0.resmp) this.m0.c = 4;
-    }
-    if (mv & 2) {
-      if (hm[1] === ctr) mv &= ~2;
-      else if (blank && this.p1.motion() && this.m1.resmp) this.m1.c = 4;
-    }
-    this.moving = mv;
-    if (this.hmCounter < 16) this.hmCounter++;
   }
 
   private endLine(): void {
     this.hp = 0;
-    this.hmoveLatch = false;
+    this.combArmed = false;
+    this.release = RELEASE;
     this.rdyPending = true;
     if (this.latchMode) this.sampleFireLatches();
     if (this.vsyncEnded || this.row + 1 >= MAX_LINES) this.finishFrame();
@@ -367,6 +563,13 @@ export class Tia implements Stateful {
         this.dump = dump;
         break;
       }
+      case NUSIZ0: this.wakeOne(0); this.wakeOne(2); this.p0.setNusiz(v); this.m0.setNusiz(v); break;
+      case NUSIZ1: this.wakeOne(1); this.wakeOne(3); this.p1.setNusiz(v); this.m1.setNusiz(v); break;
+      case CTRLPF:
+        this.ctrlpf = v;
+        this.bl.width = 1 << ((v >> 4) & 3);
+        this.prioMode = (v & 4 ? PRIO_PFP : 0) | ((v & 6) === 2 ? PRIO_SCORE : 0);
+        break;
       case REFP0: this.p0.refp = (v & 8) !== 0; break;
       case REFP1: this.p1.refp = (v & 8) !== 0; break;
       case PF0: case PF1: case PF2: {
@@ -374,20 +577,52 @@ export class Tia implements Stateful {
         this.pf = ((this.pfRegs[0] >> 4) & 0x0f) | (rev8(this.pfRegs[1]) << 4) | (this.pfRegs[2] << 12);
         break;
       }
+      // Reset strobes: the counter plant (the strobe level was raised by write()).
+      case RESP0: this.wakeOne(0); this.p0.plant(); break;
+      case RESP1: this.wakeOne(1); this.p1.plant(); break;
+      case RESM0: this.wakeOne(2); this.m0.kill(); this.m0.plant(); break;
+      case RESM1: this.wakeOne(3); this.m1.kill(); this.m1.plant(); break;
+      case RESBL: this.wakeOne(4); this.bl.kill(); this.bl.plant(); break;
       case GRP0: this.p0.grpNew = v; this.p1.grpOld = this.p1.grpNew; break;
-      case GRP1: this.p1.grpNew = v; this.p0.grpOld = this.p0.grpNew; this.bl.enOld = this.bl.enNew; break;
-      case ENAM0: this.m0.enabled = (v & 2) !== 0; break;
-      case ENAM1: this.m1.enabled = (v & 2) !== 0; break;
-      case ENABL: this.bl.enNew = (v & 2) !== 0; break;
+      case GRP1:
+        this.p1.grpNew = v; this.p0.grpOld = this.p0.grpNew;
+        this.bl.enOld = this.bl.enNew; this.bl.updateEnable();
+        break;
+      case ENAM0: this.m0.enabled = (v & 2) !== 0; this.m0.updateEnable(); break;
+      case ENAM1: this.m1.enabled = (v & 2) !== 0; this.m1.updateEnable(); break;
+      case ENABL: this.bl.enNew = (v & 2) !== 0; this.bl.updateEnable(); break;
       case HMP0: case HMP1: case HMM0: case HMM1: case HMBL:
-        this.hm[addr - HMP0] = ((v >> 4) ^ 8) & 15;
+        this.hm[addr - HMP0] = ((v >> 4) ^ 7) & 15;
+        this.hmDirty = this.motionBusy = true;
         break;
-      case HMCLR: this.hm.fill(8); break;
-      case HMOVE:
-        this.hmCounter = 0;
-        this.moving = 31;
-        break;
+      case HMCLR: this.hm.fill(7); this.hmDirty = this.motionBusy = true; break;
+      case VDELP0: this.p0.vdel = (v & 1) !== 0; break;
+      case VDELP1: this.p1.vdel = (v & 1) !== 0; break;
+      case VDELBL: this.bl.vdel = (v & 1) !== 0; this.bl.updateEnable(); break;
+      case RESMP0: this.wakeOne(0); this.wakeOne(2); this.setResmp(this.m0, this.p0, v); break;
+      case RESMP1: this.wakeOne(1); this.wakeOne(3); this.setResmp(this.m1, this.p1, v); break;
+      case CXCLR: this.cx = 0; break;
+      case AUDC0: this.a0.audc = v & 15; break;
+      case AUDC1: this.a1.audc = v & 15; break;
+      case AUDF0: this.a0.audf = v & 31; break;
+      case AUDF1: this.a1.audf = v & 31; break;
+      case AUDV0: this.a0.audv = v & 15; break;
+      case AUDV1: this.a1.audv = v & 15; break;
     }
+  }
+
+  /**
+   * RESMPx: while set the missile is hidden. Clearing it parks the missile so that its first
+   * pixel lands 4 / 6 / 10 clocks right of the player's first pixel (1x / 2x / 4x).
+   */
+  private setResmp(m: Bar, p: Player, v: number): void {
+    const lock = (v & 2) !== 0;
+    if (m.resmp && !lock) {
+      const centre = p.nusiz === 5 ? 8 : p.nusiz === 7 ? 12 : 5;
+      m.c = (p.c + 160 - centre) % 160;
+    }
+    m.resmp = lock;
+    m.updateEnable();
   }
 
   // --- Bus ---------------------------------------------------------------------------------
@@ -398,7 +633,9 @@ export class Tia implements Stateful {
     if (addr < 0x2d) this.regs[addr] = value;
     const d = DELAY[addr];
     if (d !== 0) {
-      if (addr === HMOVE) this.hmoveLatch = true;
+      // The decoded RESPx / RESMx strobe level rises a clock before this write lands and holds
+      // the START decode until the plant: a wrap in the clock just run is retracted.
+      if (addr >= RESP0 && addr <= RESM1) this.resetRise(addr);
       this.enqueue(addr, value, d);
       return;
     }
@@ -416,48 +653,24 @@ export class Tia implements Stateful {
         if (this.hp !== 0) { this.rdyFlag = false; this.rdyPending = false; }
         break;
       case RSYNC: this.hp = 225; break;
-      case NUSIZ0: this.p0.setNusiz(value); this.m0.setNusiz(value); break;
-      case NUSIZ1: this.p1.setNusiz(value); this.m1.setNusiz(value); break;
       case COLUP0: this.colors[C_P0] = value & 0xfe; break;
       case COLUP1: this.colors[C_P1] = value & 0xfe; break;
       case COLUPF: this.colors[C_PF] = value & 0xfe; break;
       case COLUBK: this.colors[C_BK] = value & 0xfe; break;
-      case CTRLPF:
-        this.ctrlpf = value;
-        this.bl.width = 1 << ((value >> 4) & 3);
-        this.prioMode = (value & 4 ? PRIO_PFP : 0) | ((value & 6) === 2 ? PRIO_SCORE : 0);
+      case HMOVE:
+        this.armStage = ARM_SET;
+        this.justStrobed = true;
+        this.combPending = COMB_DECODE;
+        this.motionBusy = true;
         break;
-      case RESP0: this.p0.c = this.resetValue(); break;
-      case RESP1: this.p1.c = this.resetValue(); break;
-      case RESM0: this.m0.c = this.resetValue(); break;
-      case RESM1: this.m1.c = this.resetValue(); break;
-      case RESBL: this.bl.c = this.resetValue(); break;
-      case AUDC0: this.a0.audc = value & 15; break;
-      case AUDC1: this.a1.audc = value & 15; break;
-      case AUDF0: this.a0.audf = value & 31; break;
-      case AUDF1: this.a1.audf = value & 31; break;
-      case AUDV0: this.a0.audv = value & 15; break;
-      case AUDV1: this.a1.audv = value & 15; break;
-      case VDELP0: this.p0.vdel = (value & 1) !== 0; break;
-      case VDELP1: this.p1.vdel = (value & 1) !== 0; break;
-      case VDELBL: this.bl.vdel = (value & 1) !== 0; break;
-      case RESMP0: this.m0.resmp = (value & 2) !== 0; break;
-      case RESMP1: this.m1.resmp = (value & 2) !== 0; break;
-      case CXCLR: this.cx = 0; break;
     }
   }
 
-  /**
-   * Counter value loaded by RESxx. In the visible area the object then draws 5 (player) / 4
-   * (missile, ball) pixels after the strobe. During HBLANK the counter is held two counts
-   * further (player at pixel 3, missile/ball at 2). A strobe in the last 3 clocks of an HBLANK
-   * extended by HMOVE is released too late for the first motion clock and loses one count.
-   */
-  private resetValue(): number {
-    const h = this.hp;
-    if (h < 68) return 2;
-    if (h < 76 && (h === 68 ? this.hmoveLatch : this.extBlank)) return h < 73 ? 2 : 1;
-    return 0;
+  private resetRise(addr: number): void {
+    this.wakeOne(addr - RESP0);
+    const o = addr === RESP0 ? this.p0 : addr === RESP1 ? this.p1 : addr === RESM0 ? this.m0 : this.m1;
+    o.retract(this.clk);
+    o.hold = true;
   }
 
   read(addr: number, openBus: number): number {
@@ -509,18 +722,22 @@ export class Tia implements Stateful {
   // --- Debugger ----------------------------------------------------------------------------
 
   debug(): TiaDebug {
+    this.wakeAll();
     const h = this.hp;
-    const next = h >= 68 && !(h < 76 && this.extBlank) ? h - 68 : (this.hmoveLatch ? 8 : 0);
+    // Pixel whose sample sees the current counters (the first edge of a line comes one clock
+    // before its first visible pixel).
+    const comb = h >= 64 ? this.release === RELEASE_COMB : this.combArmed || this.combPending >= 0;
+    const next = h >= 68 && h >= this.release ? h - 68 : comb ? 7 : -1;
     const hmRaw = (i: number): number => this.regs[HMP0 + i] >> 4;
     const cxReg = (i: number): number => ((this.cx >> (i * 2)) & 3) << 6;
     const inpt: number[] = [];
     for (let i = 8; i < 14; i++) inpt.push(this.peek(i) & 0x80);
     const pl = (p: Player, i: number) => ({
-      pos: objectPosition(p.c, next, p.scale === 1 ? 5 : 6),
+      pos: objectPosition(p.c, next, p.scale === 1 ? 6 : 7),
       nusiz: this.regs[NUSIZ0 + i], grpNew: p.grpNew, grpOld: p.grpOld, vdel: p.vdel, refp: p.refp, hm: hmRaw(i),
     });
-    const ms = (m: Missile, i: number) => ({
-      pos: objectPosition(m.c, next, 4), size: m.width, enabled: m.enabled, resmp: m.resmp, hm: hmRaw(2 + i),
+    const ms = (m: Bar, i: number) => ({
+      pos: objectPosition(m.c, next, 5), size: m.width, enabled: m.enabled, resmp: m.resmp, hm: hmRaw(2 + i),
     });
     return {
       scanline: this.row,
@@ -529,7 +746,7 @@ export class Tia implements Stateful {
       vsync: this.vsync,
       vblank: this.vblank,
       wsync: !this.rdyFlag,
-      hmoveLatch: this.hmoveLatch,
+      hmoveLatch: this.combArmed || this.combPending >= 0,
       hmoveActive: this.moving !== 0,
       regs: Object.fromEntries(WRITE_REG_NAMES.map((n, i) => [n, this.regs[i]])),
       colors: { p0: this.colors[C_P0], p1: this.colors[C_P1], pf: this.colors[C_PF], bk: this.colors[C_BK] },
@@ -538,7 +755,7 @@ export class Tia implements Stateful {
       players: [pl(this.p0, 0), pl(this.p1, 1)],
       missiles: [ms(this.m0, 0), ms(this.m1, 1)],
       ball: {
-        pos: objectPosition(this.bl.c, next, 4), size: this.bl.width,
+        pos: objectPosition(this.bl.c, next, 5), size: this.bl.width,
         enNew: this.bl.enNew, enOld: this.bl.enOld, vdel: this.bl.vdel, hm: hmRaw(4),
       },
       collisions: {
@@ -556,6 +773,7 @@ export class Tia implements Stateful {
   // --- Savestate ---------------------------------------------------------------------------
 
   saveState(w: StateWriter): void {
+    this.wakeAll(); // counters of sleeping objects caught up; no behavioural change
     w.i32(this.frameCount);
     w.u8(this.hp); w.i32(this.row);
     w.bool(this.rdyFlag); w.bool(this.rdyPending);
@@ -567,7 +785,10 @@ export class Tia implements Stateful {
     this.p0.saveState(w); this.p1.saveState(w);
     this.m0.saveState(w); this.m1.saveState(w);
     this.bl.saveState(w);
-    w.bytes(this.hm); w.u8(this.moving); w.u8(this.hmCounter); w.bool(this.hmoveLatch); w.bool(this.extBlank);
+    w.bytes(this.hm); w.bytes(this.hmCap); w.bool(this.hmDirty);
+    w.u8(this.armStage); w.bool(this.justStrobed); w.i32(this.ripple); w.u8(this.moving);
+    w.u8(this.mergeMask); w.u8(this.subMask);
+    w.i32(this.combPending); w.bool(this.combArmed); w.u8(this.release);
     w.i32(this.cx);
     w.bool(this.latchMode); w.bool(this.fireLatch0); w.bool(this.fireLatch1); w.bool(this.dump); w.f64(this.dumpRelease);
     // Delay wheel, normalised so slot 0 is the next clock.
@@ -595,7 +816,6 @@ export class Tia implements Stateful {
     this.blankOut = this.vsync || this.vblank;
     r.bytes(this.colors);
     this.ctrlpf = r.u8();
-    this.bl.width = 1 << ((this.ctrlpf >> 4) & 3);
     this.prioMode = (this.ctrlpf & 4 ? PRIO_PFP : 0) | ((this.ctrlpf & 6) === 2 ? PRIO_SCORE : 0);
     r.bytes(this.pfRegs);
     this.pf = ((this.pfRegs[0] >> 4) & 0x0f) | (rev8(this.pfRegs[1]) << 4) | (this.pfRegs[2] << 12);
@@ -603,8 +823,14 @@ export class Tia implements Stateful {
     this.p0.loadState(r); this.p1.loadState(r);
     this.m0.loadState(r); this.m1.loadState(r);
     this.bl.loadState(r);
-    this.bl.width = 1 << ((this.ctrlpf >> 4) & 3);
-    r.bytes(this.hm); this.moving = r.u8(); this.hmCounter = r.u8(); this.hmoveLatch = r.bool(); this.extBlank = r.bool();
+    r.bytes(this.hm); r.bytes(this.hmCap); this.hmDirty = r.bool();
+    this.armStage = r.u8() & 3; this.justStrobed = r.bool(); this.ripple = Math.max(-1, Math.min(15, r.i32()));
+    this.moving = r.u8() & 31;
+    this.mergeMask = r.u8() & 31; this.subMask = r.u8() & 31;
+    this.combPending = Math.max(-1, Math.min(COMB_DECODE, r.i32())); this.combArmed = r.bool();
+    this.release = r.u8() === RELEASE_COMB ? RELEASE_COMB : RELEASE;
+    this.updateMotionBusy();
+    this.resetSleep();
     this.cx = r.i32();
     this.latchMode = r.bool(); this.fireLatch0 = r.bool(); this.fireLatch1 = r.bool(); this.dump = r.bool(); this.dumpRelease = r.f64();
     this.qSlot = 0;

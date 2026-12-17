@@ -13,6 +13,7 @@ export class AudioEngine {
   private volume = 0.7;
   private muted = false;
   private loading: Promise<void> | null = null;
+  private attempts = 0;
   /** Buffered audio in ms as last reported by the worklet. */
   bufferedMs = 0;
   error: string | null = null;
@@ -29,7 +30,8 @@ export class AudioEngine {
       if (this.ctx.state === 'suspended') await this.ctx.resume().catch(() => undefined);
       return;
     }
-    if (!this.loading) this.loading = this.init();
+    if (this.attempts >= 3 && !this.loading) return; // gave up: no endless retries (and error toasts) on every click
+    if (!this.loading) { this.attempts++; this.loading = this.init(); }
     await this.loading;
   }
 
@@ -38,6 +40,8 @@ export class AudioEngine {
       const ctx = new AudioContext({ latencyHint: 'interactive' });
       this.ctx = ctx;
       ctx.onstatechange = () => this.onStateChange?.();
+      // Safari only allows resume() inside the user gesture, which is over after the first await below.
+      void ctx.resume().catch(() => undefined);
       await ctx.audioWorklet.addModule(workletUrl);
       const node = new AudioWorkletNode(ctx, 'a26-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
       node.port.onmessage = (e: MessageEvent) => { if (typeof e.data?.fill === 'number') this.bufferedMs = e.data.fill; };
@@ -55,7 +59,9 @@ export class AudioEngine {
       this.ctx = null;
       this.node = null;
       this.loading = null;
+      return;
     }
+    this.error = null;
   }
 
   setSourceRate(hz: number): void {
