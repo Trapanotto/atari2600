@@ -1,0 +1,757 @@
+import { describe, expect, it } from 'vitest';
+import { Tia } from '../src/core/tia';
+import { createInputState, MAX_LINES, StateReader, StateWriter, type InputState } from '../src/core/types';
+
+// Register addresses
+const VSYNC = 0x00, VBLANK = 0x01, WSYNC = 0x02, RSYNC = 0x03, NUSIZ0 = 0x04, NUSIZ1 = 0x05;
+const COLUP0 = 0x06, COLUP1 = 0x07, COLUPF = 0x08, COLUBK = 0x09, CTRLPF = 0x0a;
+const REFP0 = 0x0b, PF0 = 0x0d, PF1 = 0x0e, PF2 = 0x0f;
+const RESP0 = 0x10, RESP1 = 0x11, RESM0 = 0x12, RESM1 = 0x13, RESBL = 0x14;
+const GRP0 = 0x1b, GRP1 = 0x1c, ENAM0 = 0x1d, ENAM1 = 0x1e, ENABL = 0x1f;
+const HMP0 = 0x20, HMP1 = 0x21, HMM0 = 0x22, HMM1 = 0x23, HMBL = 0x24;
+const VDELP0 = 0x25, VDELBL = 0x27, RESMP0 = 0x28, HMOVE = 0x2a, HMCLR = 0x2b, CXCLR = 0x2c;
+
+const AUDC_0 = 0x15, AUDV_0 = 0x19;
+const C0 = 0x1e, C1 = 0x3e, CPF = 0x5e, CBK = 0x7e;
+
+function make(input: InputState = createInputState()): Tia {
+  return new Tia(input);
+}
+
+function runTo(t: Tia, h: number): void {
+  let n = 0;
+  while (t.hpos !== h) {
+    t.clock();
+    if (++n > 1000) throw new Error('runTo');
+  }
+}
+
+/** Runs to the start of the next line (always crosses a line boundary). */
+function nextLine(t: Tia): void {
+  do t.clock(); while (t.hpos !== 0);
+}
+
+/** Write completing at CPU cycle `cycle` of the current line (0..76). */
+function wr(t: Tia, cycle: number, addr: number, value: number): void {
+  const h = cycle * 3;
+  if (h >= 228) nextLine(t);
+  else {
+    if (t.hpos > h) throw new Error(`cycle ${cycle} already passed (hpos ${t.hpos})`);
+    runTo(t, h);
+  }
+  t.write(addr, value);
+}
+
+/** Finishes the current line and returns its 160 pixels. */
+function finishLine(t: Tia): Uint8Array {
+  const row = t.scanline;
+  const cur = t.current;
+  nextLine(t);
+  return cur.pixels.slice(row * 160, row * 160 + 160);
+}
+
+function runLines(t: Tia, n: number): void {
+  for (let i = 0; i < n; i++) nextLine(t);
+}
+
+function firstOf(line: Uint8Array, color: number): number {
+  return line.indexOf(color);
+}
+
+/** Start pixels of runs of `color`. */
+function runsOf(line: Uint8Array, color: number): number[] {
+  const r: number[] = [];
+  for (let x = 0; x < 160; x++) if (line[x] === color && (x === 0 || line[x - 1] !== color)) r.push(x);
+  return r;
+}
+
+function countOf(line: Uint8Array, color: number): number {
+  let n = 0;
+  for (const p of line) if (p === color) n++;
+  return n;
+}
+
+const mod160 = (x: number) => ((x % 160) + 160) % 160;
+const signedHm = (v: number) => (v < 8 ? v : v - 16);
+
+describe('TIA object positions', () => {
+  const visibleCycles = [23, 24, 25, 30, 40, 50, 60, 70, 73, 74, 75];
+  const hblankCycles = [0, 3, 10, 20, 22];
+
+  it.each(visibleCycles)('RESP0 at cycle %i in the visible area', (c) => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80);
+    wr(t, c, RESP0, 0);
+    finishLine(t);
+    finishLine(t);
+    expect(firstOf(finishLine(t), C0)).toBe(mod160(3 * c - 68 + 5));
+  });
+
+  it.each(hblankCycles)('RESP0 at cycle %i in HBLANK -> pixel 3', (c) => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80);
+    wr(t, c, RESP0, 0);
+    finishLine(t);
+    expect(firstOf(finishLine(t), C0)).toBe(3);
+  });
+
+  it('double and quad size players start one pixel later', () => {
+    for (const [nusiz, width] of [[5, 2], [7, 4]]) {
+      for (const c of [10, 40]) {
+        const t = make();
+        t.write(COLUP1, C1); t.write(GRP1, 0x80); t.write(NUSIZ1, nusiz);
+        wr(t, c, RESP1, 0);
+        finishLine(t);
+        const l = finishLine(t);
+        const expected = c <= 22 ? 4 : 3 * c - 68 + 6;
+        expect(firstOf(l, C1)).toBe(expected);
+        expect(countOf(l, C1)).toBe(width);
+      }
+    }
+  });
+
+  it.each([...hblankCycles, ...visibleCycles])('missiles and ball, strobe at cycle %i', (c) => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(COLUP1, C1); t.write(COLUPF, CPF);
+    t.write(ENAM0, 2); t.write(ENABL, 2);
+    t.write(ENAM1, 2);
+    wr(t, c, RESM0, 0);
+    finishLine(t);
+    finishLine(t);
+    const expected = c <= 22 ? 2 : mod160(3 * c - 68 + 4);
+    let l = finishLine(t);
+    expect(firstOf(l, C0)).toBe(expected);
+    const t2 = make();
+    t2.write(COLUPF, CPF); t2.write(ENABL, 2);
+    wr(t2, c, RESBL, 0);
+    finishLine(t2);
+    finishLine(t2);
+    l = finishLine(t2);
+    expect(firstOf(l, CPF)).toBe(expected);
+    const t3 = make();
+    t3.write(COLUP1, C1); t3.write(ENAM1, 2);
+    wr(t3, c, RESM1, 0);
+    finishLine(t3);
+    finishLine(t3);
+    expect(firstOf(finishLine(t3), C1)).toBe(expected);
+  });
+
+  it('player strobe: main copy from the next line on, NUSIZ copies already in the same line', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80); t.write(NUSIZ0, 3); // three close copies
+    wr(t, 70, RESP0, 0); // far right: old copies are all drawn already
+    finishLine(t);
+    wr(t, 30, RESP0, 0); // x0 = 22 -> main at 27, copies at 43, 59
+    const same = finishLine(t);
+    expect(runsOf(same, C0).filter((x) => x >= 22)).toEqual([43, 59]);
+    expect(runsOf(finishLine(t), C0)).toEqual([27, 43, 59]);
+  });
+
+  it('missile and ball width', () => {
+    for (let s = 0; s < 4; s++) {
+      const t = make();
+      t.write(COLUP0, C0); t.write(COLUPF, CPF);
+      t.write(NUSIZ0, s << 4); t.write(CTRLPF, s << 4);
+      t.write(ENAM0, 2); t.write(ENABL, 2);
+      wr(t, 30, RESM0, 0);
+      wr(t, 50, RESBL, 0);
+      finishLine(t);
+      const l = finishLine(t);
+      expect(countOf(l, C0)).toBe(1 << s);
+      expect(countOf(l, CPF)).toBe(1 << s);
+      expect(firstOf(l, C0)).toBe(26);
+      expect(firstOf(l, CPF)).toBe(86);
+    }
+  });
+
+  it('RESMP centres the missile on the player', () => {
+    for (const [nusiz, offset] of [[0, 4], [5, 8], [7, 16]]) {
+      const t = make();
+      t.write(COLUP0, C0); t.write(GRP0, 0); t.write(NUSIZ0, nusiz);
+      wr(t, 40, RESP0, 0); // player at 57
+      t.write(RESMP0, 2); t.write(ENAM0, 2);
+      runLines(t, 3);
+      expect(countOf(finishLine(t), C0)).toBe(0); // missile hidden while RESMP set
+      t.write(RESMP0, 0);
+      finishLine(t);
+      expect(firstOf(finishLine(t), C0)).toBe(57 + (nusiz ? 1 : 0) + offset);
+    }
+  });
+});
+
+describe('TIA HMOVE', () => {
+  const objects = [
+    { name: 'P0', res: RESP0, hm: HMP0, setup: (t: Tia) => { t.write(COLUP0, C0); t.write(GRP0, 0x80); }, color: C0, base: 57 },
+    { name: 'P1', res: RESP1, hm: HMP1, setup: (t: Tia) => { t.write(COLUP1, C1); t.write(GRP1, 0x80); }, color: C1, base: 57 },
+    { name: 'M0', res: RESM0, hm: HMM0, setup: (t: Tia) => { t.write(COLUP0, C0); t.write(ENAM0, 2); }, color: C0, base: 56 },
+    { name: 'M1', res: RESM1, hm: HMM1, setup: (t: Tia) => { t.write(COLUP1, C1); t.write(ENAM1, 2); }, color: C1, base: 56 },
+    { name: 'BL', res: RESBL, hm: HMBL, setup: (t: Tia) => { t.write(COLUPF, CPF); t.write(ENABL, 2); }, color: CPF, base: 56 },
+  ];
+
+  for (const o of objects) {
+    it(`${o.name}: all 16 HM values with HMOVE at cycle 3, plus comb`, () => {
+      for (let v = 0; v < 16; v++) {
+        const t = make();
+        o.setup(t);
+        t.write(COLUBK, CBK);
+        wr(t, 40, o.res, 0);
+        t.write(o.hm, v << 4);
+        finishLine(t);
+        wr(t, 3, HMOVE, 0);
+        const hm = finishLine(t);
+        // comb: 8 black pixels, then background
+        expect(Array.from(hm.slice(0, 8))).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+        expect(hm[8]).not.toBe(0);
+        const exp = o.base - signedHm(v);
+        expect(firstOf(hm, o.color)).toBe(exp);
+        const next = finishLine(t);
+        expect(next[0]).toBe(CBK); // no comb without HMOVE
+        expect(firstOf(next, o.color)).toBe(exp);
+      }
+    });
+  }
+
+  it('late HMOVE at cycle 74: no comb, motion in the next HBLANK shifted by 8', () => {
+    for (let v = 0; v < 16; v++) {
+      const t = make();
+      t.write(COLUP0, C0); t.write(GRP0, 0x80); t.write(COLUBK, CBK);
+      wr(t, 40, RESP0, 0);
+      t.write(HMP0, v << 4);
+      finishLine(t);
+      wr(t, 74, HMOVE, 0);
+      finishLine(t);
+      const l = finishLine(t);
+      expect(l[0]).toBe(CBK);
+      expect(firstOf(l, C0)).toBe(57 - (v ^ 8));
+    }
+  });
+
+  it('HMOVE at cycle 0 (written at the line boundary) still produces the comb', () => {
+    const t = make();
+    t.write(COLUBK, CBK);
+    nextLine(t);
+    t.write(HMOVE, 0);
+    const l = finishLine(t);
+    expect(l[7]).toBe(0);
+    expect(l[8]).toBe(CBK);
+  });
+
+  it('HMOVE in the visible area: no comb, no motion', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80); t.write(COLUBK, CBK);
+    wr(t, 40, RESP0, 0);
+    t.write(HMP0, 0x70);
+    finishLine(t);
+    wr(t, 30, HMOVE, 0);
+    finishLine(t);
+    const l = finishLine(t);
+    expect(l[0]).toBe(CBK);
+    expect(firstOf(l, C0)).toBe(57);
+  });
+
+  it('HMCLR timing during HMOVE: comparator sees the new value 2 clocks after the write', () => {
+    // HMP0 = +7 -> 15 pulses at hpos 16, 20, ..., 72 (counter 0..14). HMCLR makes the comparator
+    // stop at counter 8 (hpos 48) if it arrives in time; otherwise the object keeps all 15 pulses.
+    for (let c = 4; c <= 22; c++) {
+      const t = make();
+      t.write(COLUP0, C0); t.write(GRP0, 0x80);
+      wr(t, 40, RESP0, 0);
+      t.write(HMP0, 0x70);
+      finishLine(t);
+      wr(t, 3, HMOVE, 0);
+      wr(t, c, HMCLR, 0);
+      finishLine(t);
+      const expected = 3 * c + 2 <= 48 ? 57 : 50;
+      expect(firstOf(finishLine(t), C0)).toBe(expected);
+    }
+  });
+
+  it('HMxx raised mid-HMOVE extends the motion', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80);
+    wr(t, 40, RESP0, 0);
+    t.write(HMP0, 0x00); // 8 pulses: counter 0..7, stops at hpos 16+32 = 48
+    finishLine(t);
+    wr(t, 3, HMOVE, 0);
+    wr(t, 10, HMP0, 0x70); // applied at hpos 32 (counter 4): now stops at 15 -> 15 pulses
+    finishLine(t);
+    expect(firstOf(finishLine(t), C0)).toBe(50);
+  });
+
+  it('RESP0 in HBLANK on a HMOVE line: counting starts after the comb', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x80);
+    finishLine(t);
+    wr(t, 3, HMOVE, 0); // HMP0 = 0: 8 pulses before the reset? reset comes later
+    wr(t, 20, RESP0, 0); // hpos 60: after pulses at 16..44 stopped (counter 7 at 44)
+    finishLine(t);
+    expect(firstOf(finishLine(t), C0)).toBe(11);
+  });
+});
+
+describe('TIA playfield', () => {
+  function pfLine(pf0: number, pf1: number, pf2: number, ctrlpf: number): Uint8Array {
+    const t = make();
+    t.write(COLUPF, CPF); t.write(CTRLPF, ctrlpf);
+    t.write(PF0, pf0); t.write(PF1, pf1); t.write(PF2, pf2);
+    finishLine(t);
+    return finishLine(t);
+  }
+  const blocks = (l: Uint8Array) => {
+    const b: number[] = [];
+    for (let i = 0; i < 40; i++) {
+      const on = l[i * 4] === CPF;
+      for (let k = 1; k < 4; k++) expect(l[i * 4 + k] === CPF).toBe(on);
+      if (on) b.push(i);
+    }
+    return b;
+  };
+
+  it('bit order, repeated', () => {
+    expect(blocks(pfLine(0x10, 0, 0, 0))).toEqual([0, 20]);
+    expect(blocks(pfLine(0x80, 0, 0, 0))).toEqual([3, 23]);
+    expect(blocks(pfLine(0, 0x80, 0, 0))).toEqual([4, 24]);
+    expect(blocks(pfLine(0, 0x01, 0, 0))).toEqual([11, 31]);
+    expect(blocks(pfLine(0, 0, 0x01, 0))).toEqual([12, 32]);
+    expect(blocks(pfLine(0, 0, 0x80, 0))).toEqual([19, 39]);
+    expect(blocks(pfLine(0x0f, 0, 0, 0))).toEqual([]);
+  });
+
+  it('bit order, reflected', () => {
+    expect(blocks(pfLine(0x10, 0, 0, 1))).toEqual([0, 39]);
+    expect(blocks(pfLine(0, 0x80, 0, 1))).toEqual([4, 35]);
+    expect(blocks(pfLine(0, 0, 0x80, 1))).toEqual([19, 20]);
+  });
+
+  it('mid-line writes take effect 2 clocks later at block granularity', () => {
+    // Asymmetric playfield: PF0 rewritten for the right half.
+    const t = make();
+    t.write(COLUPF, CPF);
+    t.write(PF0, 0xf0);
+    finishLine(t);
+    wr(t, 28, PF0, 0x00); // hpos 84 + 2: left PF0 (pixels 0..15) done, right PF0 (80..95) not yet
+    const l = finishLine(t);
+    expect(blocks(l)).toEqual([0, 1, 2, 3]);
+    // write landing inside a block changes the next block only
+    const t2 = make();
+    t2.write(COLUPF, CPF);
+    t2.write(PF1, 0xff);
+    finishLine(t2);
+    wr(t2, 30, PF1, 0x00); // hpos 90 + 2 = 92 -> pixel 24: blocks 4,5 drawn, block 6 starts at x=24
+    expect(blocks(finishLine(t2))).toEqual([4, 5]);
+    const t3 = make();
+    t3.write(COLUPF, CPF);
+    t3.write(PF1, 0xff);
+    finishLine(t3);
+    wr(t3, 31, PF1, 0x00); // 93 + 2 = 95 -> pixel 27: block 6 already latched
+    expect(blocks(finishLine(t3))).toEqual([4, 5, 6]);
+  });
+
+  it('score mode, priority and precedence', () => {
+    const setup = (ctrlpf: number) => {
+      const t = make();
+      t.write(COLUP0, C0); t.write(COLUP1, C1); t.write(COLUPF, CPF); t.write(COLUBK, CBK);
+      t.write(CTRLPF, ctrlpf);
+      t.write(PF2, 0xff); // blocks 12..19 and 32..39 (repeat)
+      t.write(GRP0, 0xff); t.write(GRP1, 0xff);
+      wr(t, 40, RESP0, 0); // P0 57..64 (over PF blocks 14..16)
+      wr(t, 41, RESP1, 0); // P1 60..67
+      finishLine(t);
+      return finishLine(t);
+    };
+    let l = setup(0);
+    expect(l[57]).toBe(C0); expect(l[60]).toBe(C0); expect(l[65]).toBe(C1); expect(l[70]).toBe(CPF); expect(l[10]).toBe(CBK);
+    l = setup(4); // PFP
+    expect(l[57]).toBe(CPF); expect(l[65]).toBe(CPF);
+    l = setup(2); // score: left PF in COLUP0, right in COLUP1
+    expect(l[70]).toBe(C0); expect(l[130]).toBe(C1); expect(l[65]).toBe(C1);
+    l = setup(6); // score + PFP: PF in COLUPF over players
+    expect(l[57]).toBe(CPF); expect(l[130]).toBe(CPF);
+  });
+
+  it('ball keeps COLUPF in score mode; missiles share player colours and priority', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(COLUP1, C1); t.write(COLUPF, CPF);
+    t.write(CTRLPF, 0x02); t.write(ENABL, 2); t.write(ENAM1, 2);
+    wr(t, 30, RESBL, 0); // 26
+    wr(t, 50, RESM1, 0); // 86
+    finishLine(t);
+    const l = finishLine(t);
+    expect(l[26]).toBe(CPF);
+    expect(l[86]).toBe(C1);
+  });
+});
+
+describe('TIA player graphics', () => {
+  it('NUSIZ copies', () => {
+    const expected: Record<number, number[]> = {
+      0: [0], 1: [0, 16], 2: [0, 32], 3: [0, 16, 32], 4: [0, 64], 6: [0, 32, 64],
+    };
+    for (const [n, offs] of Object.entries(expected)) {
+      const t = make();
+      t.write(COLUP0, C0); t.write(GRP0, 0x80); t.write(NUSIZ0, Number(n));
+      wr(t, 30, RESP0, 0);
+      finishLine(t);
+      expect(runsOf(finishLine(t), C0)).toEqual(offs.map((o) => 27 + o));
+    }
+  });
+
+  it('missile copies follow NUSIZ', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(ENAM0, 2); t.write(NUSIZ0, 6);
+    wr(t, 30, RESM0, 0);
+    finishLine(t);
+    expect(runsOf(finishLine(t), C0)).toEqual([26, 58, 90]);
+  });
+
+  it('graphics bit order, REFP, scaling', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0b10100110);
+    wr(t, 30, RESP0, 0);
+    finishLine(t);
+    let l = finishLine(t);
+    const bits = (l: Uint8Array, at: number, w: number) => Array.from(l.slice(at, at + w)).map((p) => (p === C0 ? 1 : 0)).join('');
+    expect(bits(l, 27, 8)).toBe('10100110');
+    t.write(REFP0, 8);
+    l = finishLine(t);
+    expect(bits(l, 27, 8)).toBe('01100101');
+    t.write(REFP0, 0);
+    t.write(NUSIZ0, 5);
+    finishLine(t);
+    l = finishLine(t);
+    expect(bits(l, 28, 16)).toBe('1100110000111100');
+  });
+
+  it('VDELP0 and VDELBL use the shadow copies updated by GRP1 writes', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(COLUPF, CPF);
+    t.write(VDELP0, 1); t.write(VDELBL, 1);
+    wr(t, 30, RESP0, 0);
+    wr(t, 50, RESBL, 0);
+    t.write(GRP0, 0xff); t.write(ENABL, 2);
+    finishLine(t);
+    let l = finishLine(t);
+    expect(countOf(l, C0)).toBe(0);
+    expect(countOf(l, CPF)).toBe(0);
+    t.write(GRP1, 0);
+    finishLine(t);
+    l = finishLine(t);
+    expect(countOf(l, C0)).toBe(8);
+    expect(countOf(l, CPF)).toBe(1);
+    t.write(VDELP0, 0); t.write(GRP0, 0);
+    l = finishLine(t);
+    expect(countOf(l, C0)).toBe(0);
+  });
+
+  it('GRP0 write takes effect 1 clock later (mid-player change)', () => {
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0xff);
+    wr(t, 30, RESP0, 0); // player at 27..34 => hpos 95..102
+    finishLine(t);
+    wr(t, 32, GRP0, 0); // hpos 96 + 1 = 97 -> pixel 29: pixels 27, 28 drawn
+    expect(countOf(finishLine(t), C0)).toBe(2);
+  });
+});
+
+describe('TIA collisions', () => {
+  const objs = {
+    P0: (t: Tia) => t.write(GRP0, 0xff),
+    P1: (t: Tia) => t.write(GRP1, 0xff),
+    M0: (t: Tia) => t.write(ENAM0, 2),
+    M1: (t: Tia) => t.write(ENAM1, 2),
+    BL: (t: Tia) => t.write(ENABL, 2),
+    PF: (t: Tia) => { t.write(PF0, 0xff); t.write(PF1, 0xff); t.write(PF2, 0xff); },
+  };
+  type O = keyof typeof objs;
+  const pairs: [O, O, number, number][] = [
+    ['M0', 'P1', 0, 0x80], ['M0', 'P0', 0, 0x40],
+    ['M1', 'P0', 1, 0x80], ['M1', 'P1', 1, 0x40],
+    ['P0', 'PF', 2, 0x80], ['P0', 'BL', 2, 0x40],
+    ['P1', 'PF', 3, 0x80], ['P1', 'BL', 3, 0x40],
+    ['M0', 'PF', 4, 0x80], ['M0', 'BL', 4, 0x40],
+    ['M1', 'PF', 5, 0x80], ['M1', 'BL', 5, 0x40],
+    ['BL', 'PF', 6, 0x80],
+    ['P0', 'P1', 7, 0x80], ['M0', 'M1', 7, 0x40],
+  ];
+
+  function setup(): Tia {
+    const t = make();
+    t.write(NUSIZ0, 0x30); t.write(NUSIZ1, 0x30); t.write(CTRLPF, 0x30);
+    wr(t, 40, RESP0, 0); t.write(RESP1, 0); t.write(RESM0, 0); t.write(RESM1, 0); t.write(RESBL, 0);
+    finishLine(t);
+    return t;
+  }
+
+  it.each(pairs)('%s-%s', (a, b, reg, bit) => {
+    const t = setup();
+    objs[a](t); objs[b](t);
+    finishLine(t);
+    for (let r = 0; r < 8; r++) {
+      const v = t.read(r, 0);
+      expect(v & 0xc0).toBe(r === reg ? bit : 0);
+    }
+    t.write(CXCLR, 0);
+    expect(t.read(reg, 0) & 0xc0).toBe(0);
+  });
+
+  it('latched during VBLANK, but not during the HMOVE comb', () => {
+    let t = setup();
+    t.write(VBLANK, 2);
+    objs.P0(t); objs.P1(t);
+    const l = finishLine(t);
+    expect(countOf(l, 0)).toBe(160);
+    expect(t.read(7, 0) & 0x80).toBe(0x80);
+
+    t = make();
+    t.write(GRP0, 0xf0); t.write(GRP1, 0xf0);
+    wr(t, 10, RESP0, 0); t.write(RESP1, 0); // both at 3..6
+    finishLine(t);
+    finishLine(t);
+    expect(t.read(7, 0) & 0x80).toBe(0x80);
+    t.write(CXCLR, 0);
+    t.write(HMCLR, 0);
+    runTo(t, 9);
+    t.write(HMOVE, 0); // HM = 0: no net motion, comb hides pixels 0..7
+    finishLine(t);
+    expect(t.read(7, 0) & 0x80).toBe(0);
+  });
+
+  it('undriven bits come from the open bus, addresses mirror', () => {
+    const t = make();
+    expect(t.read(0x00, 0x3f)).toBe(0x3f);
+    expect(t.read(0x06, 0x7f)).toBe(0x7f);
+    expect(t.read(0x30, 0x15)).toBe(0x15);
+    expect(t.read(0x1c, 0x00)).toBe(0x80); // INPT4 mirror, not pressed
+    expect(t.read(0x0e, 0xa5)).toBe(0xa5);
+  });
+});
+
+describe('TIA sync and frames', () => {
+  it('WSYNC halts until the start of the next line', () => {
+    const t = make();
+    wr(t, 20, WSYNC, 0);
+    expect(t.rdy).toBe(false);
+    runTo(t, 227);
+    t.clock();
+    expect(t.hpos).toBe(0);
+    expect(t.rdy).toBe(false); // the CPU cycle ending at the line boundary is still halted
+    t.clock();
+    expect(t.rdy).toBe(true);
+    // WSYNC written exactly at the boundary costs nothing
+    runTo(t, 0);
+    t.write(WSYNC, 0);
+    t.clock();
+    expect(t.rdy).toBe(true);
+  });
+
+  it('RSYNC shortens the line', () => {
+    const t = make();
+    wr(t, 30, RSYNC, 0);
+    let n = 0;
+    while (t.hpos !== 0) { t.clock(); n++; }
+    expect(n).toBe(3);
+    expect(t.scanline).toBe(1);
+  });
+
+  function frameLoop(t: Tia, lines: number): void {
+    // VSYNC for 3 lines, the rest drawn. VSYNC off is written at the start of the 4th line.
+    wr(t, 0, VSYNC, 2);
+    runLines(t, 3);
+    t.write(VSYNC, 0);
+    runLines(t, lines - 3);
+  }
+
+  it('frame line count and buffer swap', () => {
+    const t = make();
+    t.write(COLUBK, CBK);
+    frameLoop(t, 262);
+    const n0 = t.frame.number;
+    for (let i = 0; i < 3; i++) {
+      frameLoop(t, 262);
+      expect(t.frame.lines).toBe(262);
+      expect(t.frame.number).toBe(n0 + i + 1);
+    }
+    frameLoop(t, 312);
+    expect(t.frame.lines).toBe(262); // the frame that ended in this loop started in the previous one
+    frameLoop(t, 312);
+    expect(t.frame.lines).toBe(312);
+    // the row after VSYNC ended is row 0
+    const f = t.frame;
+    expect(f.pixels[0]).toBe(CBK);
+    expect(f.pixels[311 * 160 + 159]).toBe(CBK);
+  });
+
+  it('missing VSYNC forces a frame at MAX_LINES, rows >= lines are zero', () => {
+    const t = make();
+    t.write(COLUBK, CBK);
+    runLines(t, MAX_LINES);
+    expect(t.frame.number).toBe(1);
+    expect(t.frame.lines).toBe(MAX_LINES);
+    runLines(t, MAX_LINES);
+    expect(t.frame.number).toBe(2);
+    // now short frames reuse the buffers: rows beyond `lines` must be zero
+    frameLoop(t, 200); // ends the frame started at the previous boundary early (lines = 200 - 3 + ... )
+    frameLoop(t, 200);
+    frameLoop(t, 200);
+    const f = t.frame;
+    expect(f.lines).toBe(200);
+    expect(f.pixels.subarray(200 * 160).every((p) => p === 0)).toBe(true);
+    expect(f.pixels[199 * 160 + 10]).toBe(CBK);
+  });
+
+  it('VSYNC stuck on never hangs', () => {
+    const t = make();
+    t.write(VSYNC, 2);
+    runLines(t, MAX_LINES * 3);
+    expect(t.frame.number).toBe(3);
+    expect(t.frame.lines).toBe(MAX_LINES);
+  });
+
+  it('VBLANK and VSYNC blank to colour 0', () => {
+    const t = make();
+    t.write(COLUBK, CBK);
+    t.write(VBLANK, 2);
+    finishLine(t);
+    expect(countOf(finishLine(t), 0)).toBe(160);
+    t.write(VBLANK, 0);
+    expect(countOf(finishLine(t), CBK)).toBe(160);
+  });
+});
+
+describe('TIA inputs', () => {
+  it('INPT4/5 from joystick fire, latched mode', () => {
+    const input = createInputState();
+    const t = make(input);
+    expect(t.read(0x0c, 0) & 0x80).toBe(0x80);
+    input.joystick[0].fire = true;
+    expect(t.read(0x0c, 0) & 0x80).toBe(0);
+    expect(t.read(0x0d, 0) & 0x80).toBe(0x80);
+    input.joystick[0].fire = false;
+    t.write(VBLANK, 0x40);
+    t.clock(); t.clock();
+    expect(t.read(0x0c, 0) & 0x80).toBe(0x80);
+    input.joystick[1].fire = true;
+    nextLine(t); // sampled at the line end, without a read
+    input.joystick[1].fire = false;
+    expect(t.read(0x0d, 0) & 0x80).toBe(0);
+    runLines(t, 5);
+    expect(t.read(0x0d, 0) & 0x80).toBe(0);
+    expect(t.read(0x0c, 0) & 0x80).toBe(0x80);
+    t.write(VBLANK, 0);
+    t.clock(); t.clock();
+    expect(t.read(0x0d, 0) & 0x80).toBe(0x80);
+  });
+
+  it('paddles: dump to ground and RC charge time', () => {
+    const input = createInputState();
+    input.controller = ['paddles', 'joystick'];
+    const t = make(input);
+    expect(t.read(0x0a, 0) & 0x80).toBe(0x80); // not a paddle port
+    const measure = (pos: number): number => {
+      input.paddle[1].position = pos;
+      t.write(VBLANK, 0x80);
+      runLines(t, 2);
+      expect(t.read(0x09, 0) & 0x80).toBe(0);
+      t.write(VBLANK, 0);
+      t.clock(); t.clock();
+      let lines = 0;
+      while (!(t.read(0x09, 0) & 0x80) && lines < 1000) { nextLine(t); lines++; }
+      return lines;
+    };
+    expect(measure(0)).toBe(0);
+    expect(Math.abs(measure(0.5) - 190)).toBeLessThanOrEqual(1);
+    expect(Math.abs(measure(1) - 380)).toBeLessThanOrEqual(1);
+    expect(t.read(0x0c, 0) & 0x80).toBe(0x80); // paddle fire is on SWCHA, not INPT4
+  });
+});
+
+describe('TIA savestate', () => {
+  /** Deterministic stimulus depending only on the colour clock index. */
+  function stimulus(t: Tia, k: number): void {
+    if (k % 3 !== 0) return;
+    let h = Math.imul(k, 0x9e3779b1) >>> 0;
+    h ^= h >>> 15;
+    h = Math.imul(h, 0x85ebca77) >>> 0;
+    h ^= h >>> 13;
+    if (k % (228 * 262) === 0) { t.write(VSYNC, 2); return; }
+    if (k % (228 * 262) === 228 * 3) { t.write(VSYNC, 0); return; }
+    if ((h & 7) !== 0) return;
+    const addr = (h >>> 8) % 0x2d;
+    if (addr === VSYNC || addr === WSYNC || addr === RSYNC) return;
+    t.write(addr, h >>> 20);
+  }
+
+  function hashFrame(t: Tia): number {
+    let x = 0x811c9dc5;
+    const p = t.frame.pixels;
+    for (let i = 0; i < p.length; i++) x = Math.imul(x ^ p[i], 0x01000193);
+    return x ^ t.frame.lines;
+  }
+
+  it('continuing after load gives bit-identical frames and audio', () => {
+    const input = createInputState();
+    const a = make(input);
+    let k = 0;
+    const run = (t: Tia, from: number, clocks: number, hashes: number[], audio: number[]): void => {
+      let last = t.frame.number;
+      const buf = new Float32Array(4096);
+      for (let i = 0; i < clocks; i++) {
+        stimulus(t, from + i);
+        t.clock();
+        if (t.frame.number !== last) { last = t.frame.number; hashes.push(hashFrame(t)); }
+        if (t.audio.available >= 2048) { const n = t.audio.drain(buf); for (let j = 0; j < n; j++) audio.push(buf[j]); }
+      }
+      const n = t.audio.drain(buf);
+      for (let j = 0; j < n; j++) audio.push(buf[j]);
+    };
+    run(a, 0, 228 * 262 * 3 + 228 * 100 + 77, [], []);
+    k = 228 * 262 * 3 + 228 * 100 + 77;
+    const w = new StateWriter();
+    a.saveState(w);
+    const state = w.finish();
+    a.audio.drain(new Float32Array(100000));
+
+    const b = make(input);
+    // run b differently first, so stale data would show
+    for (let i = 0; i < 100000; i++) { stimulus(b, i * 7); b.clock(); }
+    const r = new StateReader(state);
+    b.loadState(r);
+    expect(r.done).toBe(true);
+    b.audio.drain(new Float32Array(100000));
+
+    const ha: number[] = [], hb: number[] = [], aa: number[] = [], ab: number[] = [];
+    run(a, k, 228 * 262 * 4, ha, aa);
+    run(b, k, 228 * 262 * 4, hb, ab);
+    expect(ha.length).toBeGreaterThanOrEqual(3);
+    expect(hb).toEqual(ha);
+    expect(ab.length).toBe(aa.length);
+    expect(ab).toEqual(aa);
+
+    // state at the frame boundary is small
+    const c = make(input);
+    const w2 = new StateWriter();
+    c.saveState(w2);
+    expect(w2.finish().length).toBeLessThan(500);
+  });
+});
+
+describe('TIA speed', () => {
+  it('rough speed check (prints)', () => {
+    const t = make();
+    t.write(COLUBK, CBK); t.write(COLUP0, C0); t.write(GRP0, 0x5a); t.write(NUSIZ0, 3);
+    t.write(PF1, 0x55); t.write(ENAM0, 2); t.write(ENABL, 2); t.write(AUDC_0, 4); t.write(AUDV_0, 8);
+    const clocks = 3579545;
+    const start = performance.now();
+    for (let i = 0; i < clocks; i++) {
+      const h = t.hpos;
+      if (h === 9) t.write(HMOVE, 0);
+      else if (h === 30) t.write(GRP0, i & 0xff);
+      else if (h === 120) t.write(PF2, i & 0xff);
+      t.clock();
+    }
+    const ms = performance.now() - start;
+    console.log(`TIA: ${clocks} colour clocks (1 s NTSC) in ${ms.toFixed(1)} ms`);
+    expect(ms).toBeLessThan(5000);
+  });
+});
+

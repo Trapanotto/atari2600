@@ -1,0 +1,94 @@
+import type { ControllerType } from '../core/types';
+import { DEFAULT_KEYMAP, cloneKeyMap, normalizeKeyMap, type KeyMap } from './keymap';
+
+export interface Settings {
+  volume: number;
+  muted: boolean;
+  sharp: boolean;
+  crt: boolean;
+  scanlines: number;
+  mask: number;
+  curvature: number;
+  phosphor: number;
+  controllers: [ControllerType, ControllerType];
+  keymap: KeyMap;
+  touch: 'auto' | 'on' | 'off';
+  touchPort: 0 | 1;
+  mouse: 'off' | 'paddle';
+  pointerLock: boolean;
+  paddleInvert: boolean;
+  paddleKeySpeed: number;
+  gamepad: boolean;
+  debugger: boolean;
+  color: boolean;
+  difficultyA: [boolean, boolean];
+  rewind: boolean;
+}
+
+export function defaultSettings(): Settings {
+  return {
+    volume: 0.7, muted: false, sharp: false, crt: true,
+    scanlines: 0.35, mask: 0.15, curvature: 0.04, phosphor: 0.3,
+    controllers: ['joystick', 'joystick'], keymap: cloneKeyMap(DEFAULT_KEYMAP),
+    touch: 'auto', touchPort: 0, mouse: 'paddle', pointerLock: false, paddleInvert: false,
+    paddleKeySpeed: 1.2, gamepad: true, debugger: false, color: true, difficultyA: [false, false], rewind: true,
+  };
+}
+
+const num = (v: unknown, d: number, lo: number, hi: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d;
+const bool = (v: unknown, d: boolean): boolean => (typeof v === 'boolean' ? v : d);
+const oneOf = <T extends string>(v: unknown, list: readonly T[], d: T): T =>
+  typeof v === 'string' && (list as readonly string[]).includes(v) ? (v as T) : d;
+
+/** Validates untrusted stored data field by field; anything invalid falls back to the default. */
+export function normalizeSettings(raw: unknown): Settings {
+  const d = defaultSettings();
+  if (!raw || typeof raw !== 'object') return d;
+  const r = raw as Record<string, unknown>;
+  const ctl = ['joystick', 'paddles', 'none'] as const;
+  const c = Array.isArray(r.controllers) ? r.controllers : [];
+  const da = Array.isArray(r.difficultyA) ? r.difficultyA : [];
+  return {
+    volume: num(r.volume, d.volume, 0, 1),
+    muted: bool(r.muted, d.muted),
+    sharp: bool(r.sharp, d.sharp),
+    crt: bool(r.crt, d.crt),
+    scanlines: num(r.scanlines, d.scanlines, 0, 1),
+    mask: num(r.mask, d.mask, 0, 1),
+    curvature: num(r.curvature, d.curvature, 0, 0.4),
+    phosphor: num(r.phosphor, d.phosphor, 0, 0.9),
+    controllers: [oneOf(c[0], ctl, 'joystick'), oneOf(c[1], ctl, 'joystick')],
+    keymap: normalizeKeyMap(r.keymap),
+    touch: oneOf(r.touch, ['auto', 'on', 'off'] as const, d.touch),
+    touchPort: r.touchPort === 1 ? 1 : 0,
+    mouse: oneOf(r.mouse, ['off', 'paddle'] as const, d.mouse),
+    pointerLock: bool(r.pointerLock, d.pointerLock),
+    paddleInvert: bool(r.paddleInvert, d.paddleInvert),
+    paddleKeySpeed: num(r.paddleKeySpeed, d.paddleKeySpeed, 0.2, 4),
+    gamepad: bool(r.gamepad, d.gamepad),
+    debugger: bool(r.debugger, d.debugger),
+    color: bool(r.color, d.color),
+    difficultyA: [bool(da[0], false), bool(da[1], false)],
+    rewind: bool(r.rewind, d.rewind),
+  };
+}
+
+const KEY = 'atari2600.settings.v1';
+
+export function loadSettings(): Settings {
+  try {
+    const s = globalThis.localStorage?.getItem(KEY);
+    return normalizeSettings(s ? JSON.parse(s) : null);
+  } catch {
+    return defaultSettings();
+  }
+}
+
+export function saveSettings(s: Settings): void {
+  try {
+    globalThis.localStorage?.setItem(KEY, JSON.stringify(s));
+  } catch {
+    /* storage blocked or full: settings simply stay session-only */
+  }
+}

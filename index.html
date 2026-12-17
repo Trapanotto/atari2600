@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#14110f">
+  <title>Atari 2600 Emulator</title>
+</head>
+<body>
+  <a class="skip" href="#screen">Zum Bild springen</a>
+  <div class="app" id="app">
+    <header class="topbar">
+      <h1 class="brand">Atari <b>2600</b></h1>
+      <div class="actions" role="toolbar" aria-label="Hauptfunktionen">
+        <button type="button" class="btn primary" id="btnLoad">ROM laden</button>
+        <button type="button" class="btn" id="btnDemo">Demo starten</button>
+        <button type="button" class="btn" id="btnPause" aria-pressed="false" disabled>Pause</button>
+        <button type="button" class="btn" id="btnRewind" disabled title="Gedrückt halten zum Zurückspulen (Rücktaste)">Zurückspulen</button>
+        <button type="button" class="btn" id="btnSound" aria-pressed="false">Ton</button>
+        <button type="button" class="btn" id="btnFull">Vollbild</button>
+        <button type="button" class="btn" id="btnDebug" aria-pressed="false" aria-controls="debugger">Debugger</button>
+        <button type="button" class="btn" id="btnSettings" aria-haspopup="dialog">Einstellungen</button>
+      </div>
+      <input type="file" id="fileInput" accept=".a26,.bin,.rom" hidden>
+      <input type="file" id="stateInput" accept=".a26state" hidden>
+    </header>
+
+    <main class="layout">
+      <section class="cabinet" aria-label="Konsole">
+        <div class="screen-area" id="screenArea">
+          <div class="bezel">
+            <div class="stage" id="stage">
+              <canvas id="screen" tabindex="0" aria-label="Atari-2600-Bild"></canvas>
+              <div class="overlay" id="overlay">
+                <p class="overlay-title">Kein Modul eingelegt</p>
+                <p>ROM-Datei (.a26, .bin, .rom) hierher ziehen oder über „ROM laden“ öffnen.</p>
+                <p class="muted">Die Dateien bleiben in diesem Browser und werden nicht hochgeladen.</p>
+              </div>
+              <div class="toast" id="toast" role="status" aria-live="polite"></div>
+            </div>
+          </div>
+          <div class="touch" id="touch" hidden>
+            <div class="dpad" data-touch="dpad" role="group" aria-label="Steuerkreuz"><span></span></div>
+            <button type="button" class="fire" data-touch="fire" aria-label="Feuer">Feuer</button>
+          </div>
+        </div>
+
+        <div class="panel" role="group" aria-label="Konsolen-Schalter">
+          <div class="switch">
+            <button type="button" class="lever" id="swColor" role="switch" aria-checked="true" aria-label="Fernseher: Farbe oder Schwarzweiß"><span class="slot"><span class="knob"></span></span></button>
+            <span class="sw-label">Farbe<br><small>S/W</small></span>
+          </div>
+          <div class="switch">
+            <button type="button" class="lever" id="swDiffL" role="switch" aria-checked="false" aria-label="Schwierigkeit links: A (schwer) oder B (leicht)"><span class="slot"><span class="knob"></span></span></button>
+            <span class="sw-label">Schwierig&shy;keit<br><small>links A/B</small></span>
+          </div>
+          <div class="switch">
+            <button type="button" class="lever" id="swDiffR" role="switch" aria-checked="false" aria-label="Schwierigkeit rechts: A (schwer) oder B (leicht)"><span class="slot"><span class="knob"></span></span></button>
+            <span class="sw-label">Schwierig&shy;keit<br><small>rechts A/B</small></span>
+          </div>
+          <div class="switch">
+            <button type="button" class="lever momentary" id="swSelect" aria-pressed="false" aria-label="Game Select (F1)"><span class="slot"><span class="knob"></span></span></button>
+            <span class="sw-label">Game<br>Select</span>
+          </div>
+          <div class="switch">
+            <button type="button" class="lever momentary" id="swReset" aria-pressed="false" aria-label="Game Reset (F2)"><span class="slot"><span class="knob"></span></span></button>
+            <span class="sw-label">Game<br>Reset</span>
+          </div>
+        </div>
+        <div class="accent" aria-hidden="true"></div>
+      </section>
+
+      <aside class="side">
+        <section class="card" aria-labelledby="hRom">
+          <h2 id="hRom">Modul</h2>
+          <p class="rom-name" id="romName">–</p>
+          <p class="muted" id="romMeta">Noch nichts geladen.</p>
+          <div class="field-row">
+            <label for="mapperSelect">Mapper</label>
+            <select id="mapperSelect" disabled></select>
+          </div>
+          <div class="field-row">
+            <label for="regionSelect">Region</label>
+            <select id="regionSelect" disabled>
+              <option value="auto">Automatisch</option>
+              <option value="NTSC">NTSC (60 Hz)</option>
+              <option value="PAL">PAL (50 Hz)</option>
+              <option value="SECAM">SECAM (50 Hz)</option>
+            </select>
+          </div>
+          <p class="error" id="errorBox" role="alert" hidden></p>
+        </section>
+
+        <section class="card" aria-labelledby="hStates">
+          <h2 id="hStates">Spielstände</h2>
+          <ul class="slots" id="slots"></ul>
+          <div class="btn-row">
+            <button type="button" class="btn small" id="btnExport" disabled>Exportieren</button>
+            <button type="button" class="btn small" id="btnImport" disabled>Importieren</button>
+          </div>
+          <p class="muted small-print">F5 schnellspeichern, F9 schnellladen.</p>
+        </section>
+      </aside>
+    </main>
+
+    <section class="debugger" id="debugger" aria-label="Debugger" hidden></section>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+  </div>
+
+  <dialog id="settings" aria-labelledby="hSettings">
+    <form method="dialog" class="settings-form">
+      <header class="dlg-head"><h2 id="hSettings">Einstellungen</h2><button class="btn small" value="close">Schließen</button></header>
+
+      <fieldset>
+        <legend>Bild</legend>
+        <label class="check"><input type="checkbox" data-setting="sharp"> Scharf (ganzzahlige Skalierung)</label>
+        <label class="check"><input type="checkbox" data-setting="crt"> CRT-Darstellung</label>
+        <label class="range">Scanlines <input type="range" min="0" max="1" step="0.05" data-setting="scanlines"></label>
+        <label class="range">Lochmaske <input type="range" min="0" max="1" step="0.05" data-setting="mask"></label>
+        <label class="range">Wölbung <input type="range" min="0" max="0.4" step="0.02" data-setting="curvature"></label>
+        <label class="range">Nachleuchten <input type="range" min="0" max="0.9" step="0.05" data-setting="phosphor"></label>
+        <p class="muted small-print" id="rendererNote"></p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Ton</legend>
+        <label class="range">Lautstärke <input type="range" min="0" max="1" step="0.05" data-setting="volume"></label>
+        <label class="check"><input type="checkbox" data-setting="muted"> Stumm</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Eingabe</legend>
+        <label class="field-row">Linker Anschluss
+          <select data-setting="controllers.0"><option value="joystick">Joystick</option><option value="paddles">Paddles</option><option value="none">Nichts</option></select></label>
+        <label class="field-row">Rechter Anschluss
+          <select data-setting="controllers.1"><option value="joystick">Joystick</option><option value="paddles">Paddles</option><option value="none">Nichts</option></select></label>
+        <label class="check"><input type="checkbox" data-setting="gamepad"> Gamepads verwenden</label>
+        <label class="check"><input type="checkbox" data-setting="mouse" data-on="paddle" data-off="off"> Maus als Paddle</label>
+        <label class="check"><input type="checkbox" data-setting="pointerLock"> Mauszeiger beim Spielen einfangen (Paddle)</label>
+        <label class="check"><input type="checkbox" data-setting="paddleInvert"> Paddle-Richtung umkehren</label>
+        <label class="range">Paddle-Tastentempo <input type="range" min="0.2" max="4" step="0.1" data-setting="paddleKeySpeed"></label>
+        <label class="field-row">Touch-Steuerung
+          <select data-setting="touch"><option value="auto">Automatisch</option><option value="on">Immer</option><option value="off">Aus</option></select></label>
+        <label class="field-row">Touch steuert
+          <select data-setting="touchPort" data-number="true"><option value="0">linken Anschluss</option><option value="1">rechten Anschluss</option></select></label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Tastenbelegung</legend>
+        <div class="keymap" id="keymapList"></div>
+        <button type="button" class="btn small" id="btnKeysReset">Standard wiederherstellen</button>
+      </fieldset>
+
+      <fieldset>
+        <legend>Zurückspulen</legend>
+        <label class="check"><input type="checkbox" data-setting="rewind"> Zurückspulen aufzeichnen (ca. 30 Sekunden)</label>
+      </fieldset>
+    </form>
+  </dialog>
+
+  <script type="module" src="/src/ui/main.ts"></script>
+</body>
+</html>

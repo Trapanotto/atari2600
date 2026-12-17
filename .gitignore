@@ -1,0 +1,5 @@
+node_modules
+dist
+*.a26
+*.bin
+!public/demo.a26
