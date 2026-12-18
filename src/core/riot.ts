@@ -1,4 +1,5 @@
 import type { InputState, StateReader, StateWriter, Stateful } from './types';
+import { Controllers } from './controllers';
 
 const INTERVALS = [1, 8, 64, 1024];
 
@@ -42,7 +43,12 @@ export class Riot implements Stateful {
   private outB = 0;
   private ddrB = 0;
 
-  constructor(private readonly input: InputState) {}
+  /** Controller port logic (shared with the TIA when wired by Console). Riot advances its clock and owns its state. */
+  readonly controllers: Controllers;
+
+  constructor(private readonly input: InputState, controllers?: Controllers) {
+    this.controllers = controllers ?? new Controllers(input);
+  }
 
   reset(): void {
     this.ram.fill(0);
@@ -59,11 +65,14 @@ export class Riot implements Stateful {
     this.ddrA = 0;
     this.outB = 0;
     this.ddrB = 0;
+    this.controllers.reset();
   }
 
   /** One CPU cycle, before that cycle's bus access. */
   tick(): void {
     this.wrapped = false;
+    const ctl = this.controllers;
+    if (++ctl.cycle >= ctl.nextUpdate) ctl.update();
 
     const pin = this.pa7Level();
     if (pin !== this.pa7Prev) {
@@ -112,8 +121,8 @@ export class Riot implements Stateful {
     }
     if (!(addr & 4)) {
       switch (addr & 3) {
-        case 0: this.outA = value; break;
-        case 1: this.ddrA = value; break;
+        case 0: this.controllers.setPortA(value, this.ddrA); this.outA = value; break;
+        case 1: this.controllers.setPortA(this.outA, value); this.ddrA = value; break;
         case 2: this.outB = value; break;
         default: this.ddrB = value; break;
       }
@@ -165,6 +174,7 @@ export class Riot implements Stateful {
     w.u8(this.ddrA);
     w.u8(this.outB);
     w.u8(this.ddrB);
+    this.controllers.saveState(w);
   }
 
   loadState(r: StateReader): void {
@@ -182,6 +192,7 @@ export class Riot implements Stateful {
     this.ddrA = r.u8();
     this.outB = r.u8();
     this.ddrB = r.u8();
+    this.controllers.loadState(r);
   }
 
   private timint(): number {
@@ -200,31 +211,14 @@ export class Riot implements Stateful {
   /** Level of the PA7 pin (output latch if PA7 is an output). */
   private pa7Level(): boolean {
     if (this.ddrA & 0x80) return (this.outA & 0x80) !== 0;
-    const t = this.input.controller[0];
-    if (t === 'joystick') return !this.input.joystick[0].right;
-    if (t === 'paddles') return !this.input.paddle[0].fire;
-    return true;
+    const input = this.input;
+    if (input.controller[0] === 'joystick') return !input.joystick[0].right; // hot path, as Controllers.pa7()
+    return this.controllers.pa7();
   }
 
-  /** External levels of port A: joysticks active low, left port in the high nibble. */
+  /** External levels of port A (controllers.ts): active low, left port in the high nibble. */
   private pinsA(): number {
-    let v = 0xff;
-    for (let port = 0; port < 2; port++) {
-      const s = port === 0 ? 4 : 0;
-      const type = this.input.controller[port];
-      if (type === 'joystick') {
-        const j = this.input.joystick[port];
-        if (j.up) v &= ~(1 << s);
-        if (j.down) v &= ~(2 << s);
-        if (j.left) v &= ~(4 << s);
-        if (j.right) v &= ~(8 << s);
-      } else if (type === 'paddles') {
-        // Left port: paddle 0 on D7, paddle 1 on D6. Right port: paddle 2 on D3, paddle 3 on D2.
-        if (this.input.paddle[port * 2].fire) v &= ~(8 << s);
-        if (this.input.paddle[port * 2 + 1].fire) v &= ~(4 << s);
-      }
-    }
-    return v;
+    return this.controllers.pinsA();
   }
 
   /** External levels of port B: D0 reset, D1 select (active low), D3 colour, D6/D7 difficulty. */

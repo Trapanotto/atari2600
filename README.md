@@ -25,8 +25,15 @@ ROMs werden über „ROM laden“ oder per Drag & Drop geöffnet und bleiben im 
 
 Alle Tasten lassen sich in den Einstellungen ändern. Paddles laufen gleichzeitig über Maus, Tasten und Gamepads. Welches Gerät welches Paddle steuert, ist einstellbar.
 
-**Cartridges:** 2K, 4K, CV, F8, F6, F4 (jeweils auch mit SuperChip), FA, FE, E0, E7, 3F, 3E, UA, DPC.
-**Nicht unterstützt:** Supercharger, DPC+, CDF und andere ARM-Cartridges.
+**Controller:** Joystick, Paddles, Driving Controller, Tastenfeld, Trackball (CX22), Atari-ST- und Amiga-Maus, Lightgun (XG-1). Die Wahl wird je Modul gemerkt.
+
+**Cartridges**
+
+- Automatisch erkannt: 2K, 4K, CV, F8, F6, F4 (auch mit SuperChip), FA, FE, E0, E7, 3F, 3E, 3E+, UA, DPC, DF, BF, EF (auch mit SuperChip), F0, Supercharger, DPC+, CDF/CDFJ/CDFJ+
+- Von Hand zu wählen, weil ein sicheres Merkmal fehlt: 03E0, 0840, 0FA0, FC, MDM, SB, WF8, X07 sowie meist JANE und WD
+- Der Supercharger nutzt ein eigenes Ersatz-BIOS und lädt ohne Ladebildschirm.
+- CDF, CDFJ und CDFJ+ sind bisher nur mit künstlichen Testabbildern geprüft, nicht mit echten Spielen.
+
 **TV-Norm:** NTSC und PAL werden an der Zeilenzahl erkannt. SECAM unterscheidet sich im Timing nicht von PAL. Es wird nur erkannt, wenn der Dateiname die Norm nennt, etwa „Spiel (SECAM).bin“, und lässt sich sonst von Hand wählen.
 
 ## Externe Tests
@@ -40,7 +47,7 @@ Ein Filter grenzt die Auswahl ein, zum Beispiel `node scripts/external-tests.mjs
 
 Aufbau und Timing-Modell: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
-Das TIA-Modell orientiert sich am Emulator [missingno](https://github.com/ajoneil/missingno) (MIT-Lizenz), siehe [Lizenzhinweis](public/THIRD_PARTY_NOTICES.txt).
+Das TIA-Modell und Teile der Cartridge-Unterstützung orientieren sich am Emulator [missingno](https://github.com/ajoneil/missingno) (MIT-Lizenz), siehe [Lizenzhinweis](public/THIRD_PARTY_NOTICES.txt).
 
 ## Lizenz
 

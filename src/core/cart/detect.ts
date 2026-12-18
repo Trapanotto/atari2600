@@ -1,4 +1,6 @@
 import type { MapperType } from '../types';
+import { detectArmCart } from './arm-carts';
+import { isSuperchargerSize } from './supercharger';
 
 export const MAX_ROM_SIZE = 512 * 1024;
 
@@ -119,29 +121,36 @@ function looksLikeSuperchip(rom: Uint8Array): boolean {
 }
 
 /**
- * Formats that are recognised but not supported. Only unmistakable markers (ASCII tags written by the
- * board designers, or a size together with a fingerprint) count, so ordinary games cannot be hit.
+ * Rarer formats recognised by an unmistakable marker: ASCII tags written by the board designers (3E+ "TJ3E",
+ * the EF/DF/BF family "EFEF"/"EFSC" etc.) or a specific multi-byte code sequence at a size where no ordinary game
+ * exists (F0: 64K, JANE: 16K). Counting accesses to hotspot addresses is deliberately NOT used: in large images
+ * the same three bytes occur by chance several times. Formats without such a marker (WD, X07, WF8, MDM, FC, SB,
+ * 0840, 03E0, 0FA0) can only be chosen by hand, except WD in the odd 8195 byte dump size.
  */
-function unsupportedFormat(rom: Uint8Array): string | null {
+function markedFormat(rom: Uint8Array): MapperType | null {
   const n = rom.length;
-  if (n < 8192) return null;
-  const tail = (tag: string): boolean => indexOfBytes(rom, ascii(tag), n - 8, n) >= 0;
-  const at = (off: number, tag: string): boolean => indexOfBytes(rom, ascii(tag), off, off + 4) === off;
-  if (indexOfBytes(rom, ascii('TJ3E')) >= 0) return '3E+';
-  if (n >= 16384 && indexOfBytes(rom, ascii('DPC+')) >= 0) return 'DPC+';
-  if (n === 65536 && (tail('EFEF') || tail('EFSC'))) return 'EF';
-  if (n === 131072 && (tail('DFDF') || at(0xff8, 'DFSC'))) return 'DF';
-  if (n === 262144 && (tail('BFBF') || at(0xff8, 'BFSC'))) return 'BF';
-  if (n === 65536 && tigerWrites(rom, 0x3f) < 2 &&
-      indexOfBytes(rom, [0x8d, 0xf0, 0xff]) >= 0) return 'F0';
-  if (n === 16384 && indexOfBytes(rom, [0xad, 0xf1, 0xff, 0x60]) >= 0) return 'JANE';
+  const has = (tag: string): boolean => indexOfBytes(rom, ascii(tag)) >= 0;
+  if (n >= 8192 && n <= 65536 && n % 1024 === 0 && has('TJ3E')) return '3E+';
+  // Images carrying both the plain and the Superchip tag (a plain board that satisfies either detector) count as plain.
+  const family = (size: number, plain: MapperType, sc: MapperType, p: string, s: string): MapperType | null => {
+    if (n !== size) return null;
+    const hasPlain = has(p);
+    return hasPlain ? plain : has(s) ? sc : null;
+  };
+  const tagged = family(65536, 'EF', 'EFSC', 'EFEF', 'EFSC') ?? family(131072, 'DF', 'DFSC', 'DFDF', 'DFSC') ??
+    family(262144, 'BF', 'BFSC', 'BFBF', 'BFSC');
+  if (tagged) return tagged;
+  // Both signatures are only consulted if no Tigervision evidence is present (a 3F game that happens to contain them).
+  if (n === 65536 && tigerWrites(rom, 0x3f) < 2 && indexOfBytes(rom, [0x8d, 0xf0, 0xff]) >= 0) return 'F0';
+  if (n === 16384 && indexOfBytes(rom, [0xad, 0xf1, 0xff, 0x60]) >= 0 && countRefs(rom, 0x1ff6, 0x1ff7) === 0) return 'JANE';
   return null;
 }
 
 function sizeError(n: number): Error {
   return new Error(
     `Die ROM-Größe von ${n} Bytes wird nicht unterstützt. Gültig sind 2, 4, 8, 12, 16 und 32 KB, ` +
-    'Vielfache von 2 KB bis 512 KB (Tigervision) sowie 10240 bis 10496 Bytes (Pitfall II). ' +
+    'Vielfache von 2 KB bis 512 KB (Tigervision), 10240 bis 10496 Bytes (Pitfall II), 8195 Bytes (WD) sowie ' +
+    'Supercharger-Kassettenabbilder mit 6144 oder n x 8448 Bytes. ' +
     'Möglicherweise ist die Datei beschädigt oder hat einen Dateikopf.',
   );
 }
@@ -152,14 +161,22 @@ export function checkRomSize(n: number): void {
   if (n > MAX_ROM_SIZE) {
     throw new Error(`Die ROM-Datei ist zu groß (${n} Bytes). Maximal 512 KB werden unterstützt.`);
   }
-  if (n % 8448 === 0 || n === 6144) {
-    throw new Error('Supercharger-Kassettenabbilder (6144 oder 8448 Bytes pro Ladevorgang) werden nicht unterstützt.');
-  }
 }
 
 export function detectMapper(rom: Uint8Array): MapperType {
   const n = rom.length;
   checkRomSize(n);
+
+  // ARM boards (DPC+, CDF) carry their own driver, which the other agent's detector recognises.
+  if (n >= 24 * 1024) {
+    const arm = detectArmCart(rom);
+    if (arm) return arm;
+  }
+  // Supercharger tape images have sizes no ROM cartridge has.
+  if (isSuperchargerSize(n)) return 'AR';
+  if (n === 8195) return 'WD';
+  const marked = markedFormat(rom);
+  if (marked) return marked;
 
   if (n <= 4096) {
     if (!isPow2(n) || n < 64) throw sizeError(n);
@@ -169,14 +186,6 @@ export function detectMapper(rom: Uint8Array): MapperType {
   if (n >= 10240 && n <= 10496) return 'DPC';
   if (n === 12288) return 'FA';
   if (n % 2048 !== 0) throw sizeError(n);
-
-  const other = unsupportedFormat(rom);
-  if (other) {
-    throw new Error(
-      `Dieses Abbild gehört zum Mapper ${other}, der nicht unterstützt wird. ` +
-      'Unterstützt sind 2K, 4K, CV, F8, F6, F4 (mit und ohne Superchip), FA, FE, E0, E7, 3F, 3E, UA und DPC.',
-    );
-  }
 
   if (n === 8192) {
     if (banksIdentical(rom)) return 'F8';
@@ -227,6 +236,26 @@ function sizeDescription(type: MapperType): { ok: (n: number) => boolean; text: 
     case '3F': case '3E':
       return { ok: (n) => n >= 4096 && n <= MAX_ROM_SIZE && n % 2048 === 0, text: 'ein Vielfaches von 2048 Bytes (4 KB bis 512 KB)' };
     case 'DPC': return { ok: (n) => n >= 10240 && n <= 10496, text: '10240 bis 10496 Bytes' };
+    case 'AR':
+      return {
+        ok: (n) => n === 6144 || (n >= 8448 && n % 8448 === 0),
+        text: '6144 Bytes oder ein Vielfaches von 8448 Bytes (ein Ladevorgang je 8448 Bytes)',
+      };
+    case '3E+':
+      return { ok: (n) => n >= 1024 && n <= 65536 && n % 1024 === 0, text: 'ein Vielfaches von 1024 Bytes (1 KB bis 64 KB)' };
+    case 'EF': case 'EFSC': case 'F0': case 'X07':
+      return { ok: (n) => n === 65536, text: '65536 Bytes' };
+    case 'DF': case 'DFSC': return { ok: (n) => n === 131072, text: '131072 Bytes' };
+    case 'BF': case 'BFSC': return { ok: (n) => n === 262144, text: '262144 Bytes' };
+    case 'SB': return { ok: (n) => isPow2(n) && n >= 16384, text: 'eine Zweierpotenz von 16 KB bis 512 KB (üblich 128 KB)' };
+    case 'MDM':
+      return { ok: (n) => n >= 8192 && n % 4096 === 0, text: 'ein Vielfaches von 4096 Bytes (8 KB bis 512 KB)' };
+    case 'FC': return { ok: (n) => n === 32768, text: '32768 Bytes' };
+    case 'JANE': return { ok: (n) => n === 16384, text: '16384 Bytes' };
+    case 'WD': return { ok: (n) => n === 8192 || n === 8195, text: '8192 Bytes (oder 8195 Bytes mit Zusatzbytes)' };
+    case 'WF8': case '03E0': case '0840': case '0FA0': return { ok: (n) => n === 8192, text: '8192 Bytes' };
+    case 'DPC+': return { ok: (n) => n >= 24 * 1024 && n <= 64 * 1024, text: '24 KB bis 64 KB' };
+    case 'CDF': return { ok: (n) => n >= 32 * 1024 && n <= 512 * 1024, text: '32 KB bis 512 KB' };
   }
 }
 

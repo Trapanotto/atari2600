@@ -833,17 +833,16 @@ describe('detectMapper', () => {
     expect(() => detectMapper(seqRom(131072))).toThrow(/von Hand/);
     expect(createCartridge(seqRom(65536), '3F').type).toBe('3F');
   });
-  it('names formats that are recognised but unsupported', () => {
+  it('recognises tagged formats that used to be refused', () => {
     const tag = (size: number, off: number, text: string): Uint8Array =>
       patch(seqRom(size), off, [...text].map((c) => c.charCodeAt(0)));
-    expect(() => detectMapper(tag(8192, 0x500, 'TJ3E'))).toThrow(/3E\+.*nicht unterstützt/);
-    expect(() => detectMapper(tag(65536, 65536 - 8, 'EFEF'))).toThrow(/Mapper EF/);
-    expect(() => detectMapper(tag(131072, 0xff8, 'DFSC'))).toThrow(/Mapper DF/);
-    expect(() => detectMapper(tag(131072, 131072 - 8, 'DFDF'))).toThrow(/Mapper DF/);
-    expect(() => detectMapper(tag(262144, 262144 - 8, 'BFBF'))).toThrow(/Mapper BF/);
-    expect(() => detectMapper(tag(32768, 0x1234, 'DPC+'))).toThrow(/DPC\+/);
-    expect(() => detectMapper(patch(seqRom(65536), 0x400, [0x8d, 0xf0, 0xff]))).toThrow(/Mapper F0/);
-    expect(() => detectMapper(patch(seqRom(16384), 0x400, [0xad, 0xf1, 0xff, 0x60]))).toThrow(/JANE/);
+    expect(detectMapper(tag(8192, 0x500, 'TJ3E'))).toBe('3E+');
+    expect(detectMapper(tag(65536, 65536 - 8, 'EFEF'))).toBe('EF');
+    expect(detectMapper(tag(131072, 0xff8, 'DFSC'))).toBe('DFSC');
+    expect(detectMapper(tag(131072, 131072 - 8, 'DFDF'))).toBe('DF');
+    expect(detectMapper(tag(262144, 262144 - 8, 'BFBF'))).toBe('BF');
+    expect(detectMapper(patch(seqRom(65536), 0x400, [0x8d, 0xf0, 0xff]))).toBe('F0');
+    expect(detectMapper(patch(seqRom(16384), 0x400, [0xad, 0xf1, 0xff, 0x60]))).toBe('JANE');
     // the same bytes in an ordinary game size or a manual choice are not touched
     expect(detectMapper(tag(4096, 0x500, 'TJ3E'))).toBe('4K');
     expect(createCartridge(tag(8192, 0x500, 'TJ3E'), 'F8').type).toBe('F8');
@@ -874,9 +873,11 @@ describe('errors', () => {
     expect(() => createCartridge(new Uint8Array(20))).toThrow(/Größe/);
     expect(() => createCartridge(new Uint8Array(5000))).toThrow(/Größe/);
   });
-  it('rejects Supercharger images and oversized files', () => {
-    expect(() => createCartridge(new Uint8Array(8448))).toThrow(/Supercharger/);
-    expect(() => createCartridge(new Uint8Array(6144))).toThrow(/Supercharger/);
+  it('accepts Supercharger images and rejects oversized files', () => {
+    expect(createCartridge(new Uint8Array(8448)).type).toBe('AR');
+    expect(createCartridge(new Uint8Array(6144)).type).toBe('AR');
+    expect(createCartridge(new Uint8Array(2 * 8448)).type).toBe('AR');
+    expect(() => createCartridge(new Uint8Array(8448 + 1))).toThrow(/Größe/);
     expect(() => createCartridge(new Uint8Array(600 * 1024))).toThrow(/zu groß/);
   });
   it('an explicit mapper must match the size', () => {
@@ -889,8 +890,14 @@ describe('errors', () => {
     const sizes: Record<MapperType, number> = {
       '2K': 2048, '4K': 4096, CV: 2048, F8: 8192, F8SC: 8192, F6: 16384, F6SC: 16384, F4: 32768,
       F4SC: 32768, FA: 12288, FE: 8192, E0: 8192, E7: 16384, '3F': 8192, '3E': 8192, UA: 8192, DPC: 10240,
+      AR: 8448, '3E+': 8192, DF: 131072, DFSC: 131072, BF: 262144, BFSC: 262144, EF: 65536, EFSC: 65536,
+      F0: 65536, FC: 32768, SB: 131072, WD: 8192, WF8: 8192, X07: 65536, MDM: 32768, JANE: 16384,
+      '03E0': 8192, '0840': 8192, '0FA0': 8192,
+      // ARM boards are built by arm-carts.ts and tested there
+      'DPC+': 0, CDF: 0,
     };
     for (const [type, size] of Object.entries(sizes) as [MapperType, number][]) {
+      if (size === 0) continue;
       const c = createCartridge(seqRom(size), type);
       expect(c.type).toBe(type);
       c.reset();

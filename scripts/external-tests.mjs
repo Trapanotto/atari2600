@@ -104,12 +104,21 @@ if (which !== 'sst' && existsSync(roms)) {
   const files = readdirSync(roms, { recursive: true }).map((f) => String(f).replaceAll('\\', '/')).filter((f) => f.endsWith('.a26') && f.includes(filter)).sort();
   let pass = 0;
   const problems = [];
+  const byHand = new Set();
+  const { detectMapper } = await load('src/core/cart/index.ts');
   for (const file of files) {
     const path = join(roms, file);
     const region = /_pal\.a26$/.test(file) ? 'PAL' : /_secam\.a26$/.test(file) ? 'SECAM' : 'NTSC';
     let c;
     try {
-      c = new Console(new Uint8Array(readFileSync(path)), { region });
+      const rom = new Uint8Array(readFileSync(path));
+      // Some boards have no reliable signature and must be selected by hand: the source names the mapper.
+      const asm = join(ext, 'suite/roms', file.replace(/_(ntsc|pal|secam)\.a26$/, '.asm'));
+      const mapper = existsSync(asm) ? /^; mapper: (\S+)/m.exec(readFileSync(asm, 'utf8'))?.[1] : undefined;
+      let found = '-';
+      try { found = detectMapper(rom); } catch { /* not recognised */ }
+      if (mapper && found !== mapper) byHand.add(`${mapper} (erkannt: ${found})`);
+      c = new Console(rom, { region, mapper });
       for (let i = 0; i < 60; i++) c.runFrame();
     } catch (e) { problems.push(`${file}: ${e.message}`); continue; }
     const png = path.replace(/\.a26$/, '.png');
@@ -141,6 +150,7 @@ if (which !== 'sst' && existsSync(roms)) {
   }
   console.log(`VCS-Tests: ${pass} von ${files.length} bestanden`);
   for (const p of problems) console.log('  ' + p);
+  if (byHand.size) console.log('  Von Hand zu wählen: ' + [...byHand].join(', '));
   failed += problems.length;
 }
 if (process.env.OUT) writeFileSync(process.env.OUT, String(failed));

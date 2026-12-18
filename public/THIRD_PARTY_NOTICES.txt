@@ -1,4 +1,4 @@
-The TIA model of this emulator follows mechanisms of the missingno emulator core
+The TIA model and parts of the cartridge support follow mechanisms of the missingno emulator core
 (https://github.com/ajoneil/missingno), used under the following licence:
 
 Copyright (c) 2025 Andrew O'Neil

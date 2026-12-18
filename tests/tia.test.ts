@@ -976,3 +976,91 @@ describe('TIA speed', () => {
   });
 });
 
+
+describe('TIA revisions', () => {
+  /** Same program on two TIAs; `late` gets each listed write one colour clock later. */
+  function pair(rev: 'quickstep' | 'matchie' | 'indy500', setup: (t: Tia) => void, writes: [number, number, number][]) {
+    const a = make(); a.revision = rev;
+    const b = make();
+    for (const t of [a, b]) { setup(t); nextLine(t); }
+    for (const [h, addr, v] of writes) {
+      runTo(a, h); a.write(addr, v);
+      runTo(b, h + 1); b.write(addr, v);
+    }
+    return [finishLine(a), finishLine(b)];
+  }
+
+  it('standard by default; unknown names are rejected', () => {
+    const t = make();
+    expect(t.revision).toBe('standard');
+    expect(() => { t.revision = 'nope' as never; }).toThrow();
+  });
+
+  it('indy500: COLUBK lands one colour clock later', () => {
+    for (let h = 90; h < 102; h++) {
+      const [a, b] = pair('indy500', (t) => t.write(COLUBK, CBK), [[h, COLUBK, 0x44]]);
+      expect(Array.from(a)).toEqual(Array.from(b));
+      expect(firstOf(a, 0x44)).toBe(h + 1 - 68);
+    }
+  });
+
+  it('matchie: COLUPF lands one colour clock later', () => {
+    for (let h = 90; h < 102; h++) {
+      const [a, b] = pair('matchie', (t) => { t.write(PF0, 0xf0); t.write(PF1, 0xff); t.write(PF2, 0xff); t.write(COLUPF, CPF); }, [[h, COLUPF, 0x44]]);
+      expect(Array.from(a)).toEqual(Array.from(b));
+    }
+  });
+
+  it('quickstep: playfield bits land one colour clock later', () => {
+    let differs = 0;
+    for (let h = 80; h < 110; h++) {
+      const [a, b] = pair('quickstep', (t) => { t.write(COLUPF, CPF); t.write(COLUBK, CBK); }, [[h, PF2, 0xff], [h + 21, PF2, 0]]);
+      expect(Array.from(a)).toEqual(Array.from(b));
+      const s = make();
+      s.write(COLUPF, CPF); s.write(COLUBK, CBK); nextLine(s);
+      runTo(s, h); s.write(PF2, 0xff); runTo(s, h + 21); s.write(PF2, 0);
+      if (finishLine(s).join() !== a.join()) differs++;
+    }
+    expect(differs).toBeGreaterThan(0);
+  });
+
+  it('heman: the GRP0 write copies GRP1 into its delayed register one clock later', () => {
+    for (const rev of ['standard', 'heman'] as const) {
+      const t = make();
+      t.revision = rev;
+      t.write(GRP1, 0xaa);
+      t.clock(); t.clock();
+      t.write(GRP0, 0x11);
+      t.clock(); t.clock();
+      expect(t.debug().players[0].grpNew).toBe(0x11);
+      expect(t.debug().players[1].grpOld).toBe(rev === 'standard' ? 0xaa : 0);
+      t.clock();
+      expect(t.debug().players[1].grpOld).toBe(0xaa);
+    }
+  });
+
+  it('phase revisions: HMOVE pulses in the visible area move only their object class', () => {
+    const run = (rev: 'standard' | 'koolaidman' | 'cosmicark' | 'pesco') => {
+      const t = make();
+      t.revision = rev;
+      t.write(COLUP0, C0); t.write(GRP0, 0x80); t.write(COLUP1, C1); t.write(ENAM1, 2); t.write(COLUPF, CPF); t.write(ENABL, 2);
+      t.write(COLUBK, CBK);
+      t.write(CTRLPF, 0x04); // playfield/ball above the players
+      wr(t, 30, RESP0, 0); wr(t, 45, RESM1, 0); wr(t, 60, RESBL, 0);
+      t.write(HMP0, 0x70); t.write(HMM1, 0x70); t.write(HMBL, 0x70);
+      finishLine(t);
+      wr(t, 30, HMOVE, 0);
+      finishLine(t);
+      const l = finishLine(t);
+      return [firstOf(l, C0), firstOf(l, C1), firstOf(l, CPF)];
+    };
+    const std = run('standard');
+    const kool = run('koolaidman'), cos = run('cosmicark'), pes = run('pesco');
+    expect(kool[0]).not.toBe(std[0]);
+    expect(kool.slice(1)).toEqual(std.slice(1));
+    expect(cos[1]).not.toBe(std[1]);
+    expect([cos[0], cos[2]]).toEqual([std[0], std[2]]);
+    expect(pes[2]).not.toBe(std[2]);
+    expect(pes.slice(0, 2)).toEqual(std.slice(0, 2));
+  });
+});

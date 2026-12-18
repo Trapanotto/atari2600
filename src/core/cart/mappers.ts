@@ -95,15 +95,18 @@ export class BankedCart extends BaseCart {
     private readonly rom: Uint8Array,
     private readonly hotspot: number,
     private readonly ramSize: number,
+    /** Bank selected at power on; default is the last one. DF wakes in bank 15 by convention. */
+    private readonly startBank = -1,
   ) {
     super();
     this.bankCount = rom.length / 4096;
     this.ram = new Uint8Array(ramSize);
-    this.bank = this.bankCount - 1;
+    this.bank = this.power();
   }
+  private power(): number { return this.startBank >= 0 ? this.startBank % this.bankCount : this.bankCount - 1; }
   get currentBank(): number { return this.bank; }
   reset(): void {
-    this.bank = this.bankCount - 1;
+    this.bank = this.power();
     this.ram.fill(0);
   }
   private hot(a: number, data: number): void {

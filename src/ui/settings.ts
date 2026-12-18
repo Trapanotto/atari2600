@@ -1,4 +1,6 @@
-import type { ControllerType } from '../core/types';
+import type { ControllerType, TiaRevision } from '../core/types';
+import { TIA_REVISIONS } from '../core/tia/revisions';
+import { CONTROLLER_TYPES } from './controllers';
 import { DEFAULT_PAD_TARGETS, PAD_TARGETS, type PadTarget } from './paddle-map';
 import { DEFAULT_KEYMAP, cloneKeyMap, normalizeKeyMap, type KeyMap } from './keymap';
 
@@ -28,6 +30,19 @@ export interface Settings {
   color: boolean;
   difficultyA: [boolean, boolean];
   rewind: boolean;
+  /** Trackball and mice: sensitivity factor (1 = normal). */
+  mouseSensitivity: number;
+  /** Driving controller: top speed of keys and sticks in turns per second. */
+  drivingSpeed: number;
+  /** The mouse turns the driving controller. */
+  drivingMouse: boolean;
+  /** Default TIA behaviour; a module can override it. */
+  tiaRevision: TiaRevision;
+}
+
+/** The presets are whatever TIA_REVISIONS offers right now (the set may change). */
+export function isTiaRevision(v: unknown): v is TiaRevision {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(TIA_REVISIONS, v);
 }
 
 export function defaultSettings(): Settings {
@@ -37,6 +52,7 @@ export function defaultSettings(): Settings {
     controllers: ['joystick', 'joystick'], keymap: cloneKeyMap(DEFAULT_KEYMAP),
     touch: 'auto', touchPort: 0, mouse: 'paddle', pointerLock: false, paddleInvert: false,
     paddleKeySpeed: 1.2, mousePaddle: 0, padPaddles: [...DEFAULT_PAD_TARGETS], gamepad: true, debugger: false, color: true, difficultyA: [false, false], rewind: true,
+    mouseSensitivity: 1, drivingSpeed: 2.5, drivingMouse: false, tiaRevision: 'standard',
   };
 }
 
@@ -51,7 +67,7 @@ export function normalizeSettings(raw: unknown): Settings {
   const d = defaultSettings();
   if (!raw || typeof raw !== 'object') return d;
   const r = raw as Record<string, unknown>;
-  const ctl = ['joystick', 'paddles', 'none'] as const;
+  const ctl = CONTROLLER_TYPES;
   const c = Array.isArray(r.controllers) ? r.controllers : [];
   const da = Array.isArray(r.difficultyA) ? r.difficultyA : [];
   const pp = Array.isArray(r.padPaddles) ? r.padPaddles : [];
@@ -79,6 +95,10 @@ export function normalizeSettings(raw: unknown): Settings {
     color: bool(r.color, d.color),
     difficultyA: [bool(da[0], false), bool(da[1], false)],
     rewind: bool(r.rewind, d.rewind),
+    mouseSensitivity: num(r.mouseSensitivity, d.mouseSensitivity, 0.2, 4),
+    drivingSpeed: num(r.drivingSpeed, d.drivingSpeed, 0.5, 3),
+    drivingMouse: bool(r.drivingMouse, d.drivingMouse),
+    tiaRevision: isTiaRevision(r.tiaRevision) ? r.tiaRevision : d.tiaRevision,
   };
 }
 

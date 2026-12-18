@@ -2,29 +2,36 @@ import { Console, detectRegion } from '../core/console';
 import { detectMapper } from '../core/cart';
 import { getPalette } from '../core/palette';
 import {
-  CPU_HZ, VIEWPORT, LINE_PIXELS, createInputState,
-  type InputState, type MapperType, type Region,
+  CPU_HZ, KEYPAD_KEYS, VIEWPORT, LINE_PIXELS, createInputState,
+  type ControllerType, type InputState, type MapperType, type Region, type TiaRevision,
 } from '../core/types';
+import { TIA_REVISIONS } from '../core/tia/revisions';
 import { AudioEngine } from './audio';
 import { loadBreakpoints, saveBreakpoints } from './breakpoint-store';
 import { DebuggerPanel, type StepKind } from './debugger';
 import { $, el } from './dom';
 import { FullscreenController } from './fullscreen';
 import { InputManager } from './input';
-import { ACTIONS, bindKey, cloneKeyMap, DEFAULT_KEYMAP, keyLabel, type Action } from './keymap';
+import {
+  CONTROLLER_OPTIONS, controllerLabel, effectiveControllers, isNeeded, isRelativeMouse, neededTokens,
+} from './controllers';
+import {
+  ACTIONS, actionGroup, bindKey, cloneKeyMap, DEFAULT_KEYMAP, findConflicts, groupEnabled, keyLabel, setKeyLayout,
+  type Action, type ActionGroup,
+} from './keymap';
+import { MAPPER_GROUPS, mapperOptionText } from './mappers';
 import { frameDurationMs, Pacer } from './pacing';
 import { resolveRegion, type RegionOrigin } from './region-hint';
+import { emptyPrefs, RomPrefsStore, type RomPrefs } from './rom-prefs';
 import { Renderer } from './renderer';
 import { RewindBuffer } from './rewind';
 import { RomLibrary, type RecentRom } from './rom-library';
 import { loadSettings, saveSettings, type Settings } from './settings';
-import { describeStateError, MAX_STATE_BYTES, sniffRomProblem, stateFileName } from './state-utils';
+import { describeCoreError, describeStateError, MAX_STATE_BYTES, sniffRomProblem, stateFileName } from './state-utils';
 import { fnv1aHex, SLOT_COUNT, StateStore, type StateRecord } from './storage';
 import { composeBeamView, frameToTexels, toTexelPalette } from './video-convert';
 
-const MAPPERS: MapperType[] = ['2K', '4K', 'CV', 'F8', 'F8SC', 'F6', 'F6SC', 'F4', 'F4SC', 'FA', 'FE', 'E0', 'E7', '3F', '3E', 'UA', 'DPC'];
-
-interface Detected { mapper: MapperType; region: Region }
+interface Detected { mapper: MapperType | null; region: Region }
 
 export class App {
   private settings: Settings = loadSettings();
@@ -34,10 +41,17 @@ export class App {
   private romName = '';
   private romKey = '';
   private detected: Detected | null = null;
+  /** ROM that could not be started with the detected mapper; the next manual mapper choice applies to it. */
+  private pending: { bytes: Uint8Array; name: string } | null = null;
   private mapperOverride: MapperType | 'auto' = 'auto';
   private regionOverride: Region | 'auto' = 'auto';
   private regionOrigin: RegionOrigin = 'erkannt';
   private readonly library = new RomLibrary();
+  private readonly prefStore = new RomPrefsStore();
+  /** The module's own controller and TIA choices (null = global default). */
+  private prefs: RomPrefs = emptyPrefs();
+  private ctlKey = '';
+  private halted = false;
   private recents: RecentRom[] = [];
   private fs: FullscreenController | null = null;
   private lastAudioError = '';
@@ -81,6 +95,8 @@ export class App {
     this.input.bindTouch($('touch'));
     this.bindUi();
     this.populateMapperSelect();
+    this.populateDialogSelects();
+    this.buildKeypads();
     this.ensureDbg();
     this.syncSettingsUi();
     this.applySettings();
@@ -96,6 +112,8 @@ export class App {
       else { this.pacer.reset(); void this.audio.resume(); }
     });
     window.addEventListener('pagehide', () => this.flushSettings());
+    const kb = (navigator as Navigator & { keyboard?: { getLayoutMap?: () => Promise<{ get(code: string): string | undefined }> } }).keyboard;
+    kb?.getLayoutMap?.().then((m) => { setKeyLayout(m); this.refreshKeymapUi(); }, () => undefined);
     void this.refreshSlots();
     void this.refreshRecents();
     requestAnimationFrame(this.tick);
@@ -120,8 +138,10 @@ export class App {
     if (problem) { this.showError(problem); return false; }
     let choice: { region: Region; origin: RegionOrigin };
     try {
-      const mapperDetected = detectMapper(bytes);
-      const mapper = mapperOv === 'auto' ? mapperDetected : mapperOv;
+      let mapperDetected: MapperType | null = null;
+      // Boards without a reliable signature cannot be detected; a manual choice must still work.
+      try { mapperDetected = detectMapper(bytes); } catch (e) { if (mapperOv === 'auto') throw e; }
+      const mapper = mapperOv === 'auto' ? (mapperDetected as MapperType) : mapperOv;
       const regionDetected = detectRegion(bytes, mapper);
       choice = resolveRegion(regionOv, name, regionDetected);
       const con = new Console(bytes, { mapper, region: choice.region, input: this.inputState });
@@ -136,9 +156,13 @@ export class App {
       this.regionOverride = regionOv;
     } catch (e) {
       this.showError(`„${name}“ konnte nicht gestartet werden: ${e instanceof Error ? e.message : String(e)}`);
+      this.offerManualMapper(bytes, name);
       return false;
     }
+    this.pending = null;
     this.clearError();
+    this.halted = false;
+    this.prefs = this.prefStore.get(this.romKey);
     const con = this.con as Console;
     this.pal = toTexelPalette(getPalette(this.region));
     const h = VIEWPORT[this.region].height;
@@ -152,6 +176,8 @@ export class App {
     dbg.setConsole(con);
     dbg.setBreakpoints(loadBreakpoints(this.romKey));
     this.setPaused(false);
+    this.input.setAim(this.region, this.gunCurvature());
+    this.applyControllers(true);
     $('overlay').hidden = true;
     for (const id of ['btnPause', 'btnRewind', 'btnExport', 'btnImport']) $<HTMLButtonElement>(id).disabled = false;
     this.updateRomInfo();
@@ -173,6 +199,16 @@ export class App {
     }
   }
 
+  /** After a failed start: the mapper select now refers to the rejected file. */
+  private offerManualMapper(bytes: Uint8Array, name: string): void {
+    if (bytes === this.rom) return; // override of the running game failed, nothing new to offer
+    this.pending = { bytes, name };
+    const ms = $<HTMLSelectElement>('mapperSelect');
+    ms.disabled = false;
+    ms.options[0].textContent = `Von Hand wählen für „${name}“`;
+    ms.value = 'auto';
+  }
+
   private reloadWithOverrides(mapper: MapperType | 'auto', region: Region | 'auto'): void {
     if (!this.rom) return;
     const demo = this.romName.startsWith('Demo (');
@@ -192,7 +228,7 @@ export class App {
     $('romMeta').textContent = `${Number.isInteger(kb) ? kb : kb.toFixed(1)} KB · Mapper ${m} (${mapperNote}) · ${this.region} (${regionNote}) · ${banks} ${banks === 1 ? 'Bank' : 'Banks'}`;
     const ms = $<HTMLSelectElement>('mapperSelect');
     ms.disabled = false;
-    ms.options[0].textContent = `Automatisch (erkannt: ${d.mapper})`;
+    ms.options[0].textContent = d.mapper ? `Automatisch (erkannt: ${d.mapper})` : 'Automatisch (nicht erkannt)';
     ms.value = this.mapperOverride;
     const rs = $<HTMLSelectElement>('regionSelect');
     rs.disabled = false;
@@ -202,10 +238,23 @@ export class App {
     document.title = `${this.romName} – Atari 2600 Emulator`;
   }
 
+  /** Selects in the settings dialog whose options come from code (controller types, TIA presets). */
+  private populateDialogSelects(): void {
+    for (const sel of document.querySelectorAll<HTMLSelectElement>('select[data-fill]')) {
+      sel.textContent = '';
+      if (sel.dataset.fill === 'controllers') for (const o of CONTROLLER_OPTIONS) sel.append(el('option', { value: o.id, title: o.desc }, o.label));
+      else if (sel.dataset.fill === 'tia') for (const [id, label] of Object.entries(TIA_REVISIONS)) sel.append(el('option', { value: id }, label));
+    }
+  }
+
   private populateMapperSelect(): void {
     const ms = $<HTMLSelectElement>('mapperSelect');
     ms.append(el('option', { value: 'auto' }, 'Automatisch'));
-    for (const m of MAPPERS) ms.append(el('option', { value: m }, m));
+    for (const g of MAPPER_GROUPS) {
+      const og = el('optgroup', { label: g.label });
+      for (const m of g.items) og.append(el('option', { value: m }, mapperOptionText(m)));
+      ms.append(og);
+    }
   }
 
   // --- Main loop ---------------------------------------------------------------
@@ -223,7 +272,7 @@ export class App {
       this.toast('Zurückspulen ist in den Einstellungen ausgeschaltet.');
     }
     if (!this.input.rewinding) { this.rewindHint = false; this.rewindEmptyShown = false; }
-    if (this.input.rewinding && this.settings.rewind) {
+    if (this.input.rewinding && this.settings.rewind && !this.halted) {
       this.wasRewinding = true;
       this.stepRewind(now, frameMs);
       return;
@@ -253,7 +302,8 @@ export class App {
   };
 
   private runOneFrame(con: Console): boolean {
-    const r = con.runFrame();
+    let r: ReturnType<Console['runFrame']>;
+    try { r = con.runFrame(); } catch (e) { this.haltOnError(e); return false; }
     this.framesRun++;
     this.audio.pump(con.tia.audio, false);
     if (r === 'breakpoint') {
@@ -283,11 +333,21 @@ export class App {
       con.runFrame();
       this.audio.pump(con.tia.audio, true);
     } catch (e) {
-      this.showError('Zurückspulen fehlgeschlagen: ' + (e instanceof Error ? e.message : String(e)));
+      this.haltOnError(e);
       return;
     }
     this.showFrame(con);
     this.dbg?.update();
+  }
+
+  /** An exception from the core (for example an ARM program over its budget) stops the emulation once, with a readable message. */
+  private haltOnError(e: unknown): void {
+    this.halted = true;
+    this.input.rewinding = false;
+    this.wasRewinding = false;
+    $('btnRewind').classList.remove('active');
+    this.setPaused(true);
+    this.showError(describeCoreError(e));
   }
 
   private showFrame(con: Console): void {
@@ -339,13 +399,15 @@ export class App {
     const con = this.con;
     if (!con) return;
     if (!this.paused) this.setPaused(true);
-    switch (kind) {
-      case 'clock': con.stepColorClock(); break;
-      case 'cycle': con.stepCycle(); break;
-      case 'instruction': con.stepInstruction(); break;
-      case 'scanline': con.stepScanline(); break;
-      case 'frame': if (con.runFrame() === 'breakpoint') this.toast('Breakpoint erreicht.'); break;
-    }
+    try {
+      switch (kind) {
+        case 'clock': con.stepColorClock(); break;
+        case 'cycle': con.stepCycle(); break;
+        case 'instruction': con.stepInstruction(); break;
+        case 'scanline': con.stepScanline(); break;
+        case 'frame': if (con.runFrame() === 'breakpoint') this.toast('Breakpoint erreicht.'); break;
+      }
+    } catch (e) { this.haltOnError(e); return; }
     this.audio.pump(con.tia.audio, true);
     this.showPausedView();
     this.dbg?.update(true);
@@ -426,6 +488,8 @@ export class App {
     const con = this.con;
     if (!con) return;
     con.loadState(data);
+    this.halted = false;
+    this.clearError();
     this.rewind.clear();
     this.audio.clear();
     this.pacer.reset();
@@ -486,6 +550,10 @@ export class App {
   }
 
   // --- Settings ------------------------------------------------------------------
+  private savePrefs(): void {
+    if (this.romKey) this.prefStore.set(this.romKey, this.prefs);
+  }
+
   private persist(): void {
     window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => { this.saveTimer = 0; saveSettings(this.settings); }, 200);
@@ -506,10 +574,15 @@ export class App {
     this.renderer.setOptions({ sharp: s.sharp, crt: s.crt, scanlines: s.scanlines, mask: s.mask, curvature: s.curvature, phosphor: s.phosphor });
     this.audio.setVolume(s.volume, s.muted);
     this.input.setSettings(s);
+    this.input.setAim(this.region, this.gunCurvature());
+    this.applyControllers();
+    this.applyTia();
     this.inputState.color = s.color;
     this.inputState.difficultyA = [s.difficultyA[0], s.difficultyA[1]];
     const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-    $('touch').hidden = !(s.touch === 'on' || (s.touch === 'auto' && coarse));
+    const touchType = this.controllers()[s.touchPort];
+    const touchUseful = touchType !== 'keypad' && touchType !== 'none' && touchType !== 'lightgun';
+    $('touch').hidden = !(touchUseful && (s.touch === 'on' || (s.touch === 'auto' && coarse)));
     const lever = (id: string, on: boolean): void => $(id).setAttribute('aria-checked', String(on));
     lever('swColor', s.color);
     lever('swDiffL', s.difficultyA[0]);
@@ -521,6 +594,96 @@ export class App {
     if (s.debugger) this.ensureDbg().setVisible(true);
     else this.dbg?.setVisible(false);
     if (this.con && this.paused) this.showPausedView();
+  }
+
+  // --- Controllers and TIA ---------------------------------------------------------
+  private controllers(): [ControllerType, ControllerType] {
+    return effectiveControllers(this.settings.controllers, this.prefs.controllers);
+  }
+
+  /** Curvature the picture is really drawn with: the shader only warps in the WebGL CRT view. */
+  private gunCurvature(): number {
+    return this.renderer.backend === 'webgl2' && this.settings.crt ? this.settings.curvature : 0;
+  }
+
+  private effectiveTia(): TiaRevision { return this.prefs.tia ?? this.settings.tiaRevision; }
+
+  /** Applies the revision to the running console (live). */
+  private applyTia(): void {
+    const tia = this.con?.tia as unknown as { revision: TiaRevision } | undefined;
+    const rev = this.effectiveTia();
+    if (tia && tia.revision !== rev) tia.revision = rev;
+  }
+
+  /** Hands the attached controllers to the input and updates everything that depends on them (only when they changed). */
+  private applyControllers(force = false): void {
+    const eff = this.controllers();
+    const key = `${eff.join(',')}|${this.settings.controllers.join(',')}|${this.effectiveTia()}|${this.settings.tiaRevision}|${this.con ? 1 : 0}`;
+    if (!force && key === this.ctlKey) return;
+    this.ctlKey = key;
+    this.input.setControllers(eff);
+    this.refreshControllerUi(eff);
+  }
+
+  private refreshControllerUi(eff: [ControllerType, ControllerType]): void {
+    const has = this.con !== null;
+    // Quick choice in the module panel
+    for (let p = 0; p < 2; p++) {
+      const sel = $<HTMLSelectElement>(`ctlSelect${p}`);
+      sel.textContent = '';
+      sel.append(el('option', { value: 'default' }, `Voreinstellung (${controllerLabel(this.settings.controllers[p])})`));
+      for (const o of CONTROLLER_OPTIONS) sel.append(el('option', { value: o.id, title: o.desc }, o.label));
+      sel.value = this.prefs.controllers[p] ?? 'default';
+      sel.disabled = !has;
+    }
+    const ts = $<HTMLSelectElement>('tiaSelect');
+    ts.textContent = '';
+    ts.append(el('option', { value: 'default' }, `Voreinstellung (${TIA_REVISIONS[this.settings.tiaRevision] ?? this.settings.tiaRevision})`));
+    for (const [id, label] of Object.entries(TIA_REVISIONS)) ts.append(el('option', { value: id }, label));
+    ts.value = this.prefs.tia ?? 'default';
+    ts.disabled = !has;
+    // Settings dialog: only what matters for the attached controllers (this module's and the defaults).
+    const tokens = neededTokens([...eff, ...this.settings.controllers]);
+    for (const n of document.querySelectorAll<HTMLElement>('[data-needs]')) n.hidden = !isNeeded(n.dataset.needs ?? '', tokens);
+    this.refreshKeymapUi();
+    this.refreshKeypads(eff);
+    const kind = this.input.pointerKind;
+    $('stage').dataset.aim = kind ?? '';
+    $('stage').dataset.ctl = eff.join(' ');
+  }
+
+  /** Warns when keys are bound twice among controllers that are attached at the same time. */
+  private refreshKeyConflict(): void {
+    const c = findConflicts(this.settings.keymap, this.controllers());
+    const box = $('keyConflict');
+    box.hidden = c.length === 0;
+    box.textContent = c.length === 0 ? '' : `Doppelt belegte Taste: ${c.slice(0, 3).map((x) => keyLabel(x.code)).join(', ')}. Beide Anschlüsse reagieren darauf. Unter Einstellungen > Tastenbelegung ändern.`;
+  }
+
+  private buildKeypads(): void {
+    const box = $('keypads');
+    box.textContent = '';
+    for (let p = 0; p < 2; p++) {
+      const side = p === 0 ? 'links' : 'rechts';
+      const pad = el('div', { class: 'keypad', role: 'group', 'aria-label': `Tastenfeld ${side}`, 'data-port': p });
+      KEYPAD_KEYS.forEach((k, i) => {
+        const b = el('button', { type: 'button', class: 'kp-key', 'aria-label': `Tastenfeld ${side}: Taste ${k}`, 'data-key': i }, k);
+        this.holdButton(b, (v) => { this.input.ui.keypad[p][i] = v; });
+        pad.append(b);
+      });
+      box.append(pad);
+    }
+  }
+
+  private refreshKeypads(eff: readonly ControllerType[]): void {
+    const box = $('keypads');
+    let any = false;
+    box.querySelectorAll<HTMLElement>('.keypad').forEach((pad) => {
+      const on = eff[Number(pad.dataset.port)] === 'keypad';
+      pad.hidden = !on;
+      any ||= on;
+    });
+    box.hidden = !any;
   }
 
   private getPath(path: string): unknown {
@@ -543,6 +706,7 @@ export class App {
       else e.value = String(v);
     }
     this.refreshKeymapUi();
+    this.refreshKeyConflict();
   }
 
   private bindSettingsDialog(): void {
@@ -575,13 +739,24 @@ export class App {
   private refreshKeymapUi(): void {
     const box = $('keymapList');
     box.textContent = '';
+    const eff = this.controllers();
+    const glob = this.settings.controllers;
+    const shown = (g: ActionGroup): boolean => groupEnabled(g, eff) || groupEnabled(g, glob);
+    const titles: Record<ActionGroup, string> = {
+      global: 'Konsole und Emulator', stick0: 'Linker Anschluss: Richtung und Feuer', stick1: 'Rechter Anschluss: Richtung und Feuer',
+      keypad0: 'Tastenfeld links', keypad1: 'Tastenfeld rechts',
+    };
+    let last: ActionGroup | null = null;
     for (const a of ACTIONS) {
+      const g = actionGroup(a.id);
+      if (!shown(g)) continue;
+      if (g !== last) { box.append(el('h3', { class: 'keygroup' }, titles[g])); last = g; }
       const b = el('button', { type: 'button', class: 'keybtn', 'aria-label': `${a.label}: Taste ändern` },
         this.settings.keymap[a.id].map(keyLabel).join(' / ') || '–');
       b.addEventListener('click', () => {
         b.textContent = 'Taste drücken …';
         this.input.capture = (code) => {
-          if (code !== 'Escape') this.settings.keymap = bindKey(this.settings.keymap, a.id, code);
+          if (code !== 'Escape') this.settings.keymap = bindKey(this.settings.keymap, a.id, code, this.controllers());
           this.afterSettingsChange();
         };
       });
@@ -605,10 +780,31 @@ export class App {
     stateIn.addEventListener('change', () => { const f = stateIn.files?.[0]; stateIn.value = ''; if (f) void this.importState(f); });
 
     $<HTMLSelectElement>('mapperSelect').addEventListener('change', (e) => {
-      this.reloadWithOverrides((e.target as HTMLSelectElement).value as MapperType | 'auto', this.regionOverride);
+      const mapper = (e.target as HTMLSelectElement).value as MapperType | 'auto';
+      if (this.pending) this.loadRom(this.pending.bytes, this.pending.name, { mapper });
+      else this.reloadWithOverrides(mapper, this.regionOverride);
     });
     $<HTMLSelectElement>('regionSelect').addEventListener('change', (e) => {
       this.reloadWithOverrides(this.mapperOverride, (e.target as HTMLSelectElement).value as Region | 'auto');
+    });
+
+    for (const p of [0, 1] as const) {
+      $<HTMLSelectElement>(`ctlSelect${p}`).addEventListener('change', (e) => {
+        const v = (e.target as HTMLSelectElement).value;
+        this.prefs.controllers[p] = v === 'default' ? null : (v as ControllerType);
+        this.savePrefs();
+        this.applyControllers();
+        this.syncSettingsUi();
+        const c = this.controllers()[p];
+        this.toast(`${p === 0 ? 'Links' : 'Rechts'}: ${controllerLabel(c)}${isRelativeMouse(c) && !this.settings.pointerLock ? ' (Tipp: Mauszeiger einfangen in den Einstellungen)' : ''}`);
+      });
+    }
+    $<HTMLSelectElement>('tiaSelect').addEventListener('change', (e) => {
+      const v = (e.target as HTMLSelectElement).value;
+      this.prefs.tia = v === 'default' ? null : (v as TiaRevision);
+      this.savePrefs();
+      this.applyTia();
+      this.applyControllers();
     });
 
     const toggle = (id: string, get: () => boolean, set: (v: boolean) => void): void => {

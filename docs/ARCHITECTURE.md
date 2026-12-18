@@ -10,7 +10,9 @@ Browser Atari 2600 emulator. TypeScript (strict), Vite, Vitest, no runtime depen
 | `src/core/cpu.ts` | `Cpu6507` |
 | `src/core/tia.ts` + `src/core/tia/*` | `Tia` (video, collisions, inputs, audio) |
 | `src/core/riot.ts` | `Riot` (6532) |
-| `src/core/cart/index.ts` | `createCartridge`, `detectMapper`, mappers |
+| `src/core/controllers.ts` | `Controllers`: pins of everything plugged into the two ports, shared by RIOT and TIA; saved with the RIOT |
+| `src/core/tia/revisions.ts` | Chip variations selectable via `tia.revision` |
+| `src/core/cart/index.ts` | `createCartridge`, `detectMapper`; mappers in `mappers.ts`, `dpc.ts`, `rare.ts` (EF family aside, the rarer boards), `supercharger.ts` (AR tape images with a stand-in BIOS), `arm-carts.ts` (DPC+, CDF) |
 | `src/core/palette.ts` | `getPalette(region): Uint32Array` (128 entries, index = colour value >> 1, 0xRRGGBB) |
 | `src/tools/opcodes.ts`, `disasm.ts`, `asm.ts` | Opcode table, disassembler, mini assembler for tests and demo ROMs |
 | `src/ui/*`, `index.html` | User interface |
@@ -37,7 +39,7 @@ class Cpu6507 implements Stateful {
 }
 
 class Tia implements Stateful {
-  constructor(input: InputState);
+  constructor(input: InputState, controllers?: Controllers);
   reset(): void;
   clock(): void;                  // one colour clock
   readonly rdy: boolean;          // false while WSYNC halts the CPU
@@ -56,7 +58,7 @@ class Tia implements Stateful {
 class AudioOutput { drain(target: Float32Array): number; readonly available: number }  // mono, 0..1; ring buffer, drops oldest
 
 class Riot implements Stateful {
-  constructor(input: InputState);
+  constructor(input: InputState, controllers?: Controllers);
   readonly ram: Uint8Array;       // 128 bytes
   reset(); tick(); read(addr); write(addr, value); peek(addr);
   debug(): { intim: number; interval: number; timerFlag: boolean; swcha: number; swacnt: number; swchb: number; swbcnt: number };

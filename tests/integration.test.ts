@@ -263,3 +263,51 @@ describe('demo game', () => {
     expect(fps).toBeGreaterThan(60);
   });
 });
+
+describe('controllers and TIA revision through Console', () => {
+  it('passes tiaRevision to the TIA, switchable live', () => {
+    const c = new Console(assemble(demoSource), { tiaRevision: 'indy500' });
+    expect(c.tia.revision).toBe('indy500');
+    c.runFrame();
+    c.tia.revision = 'standard';
+    c.runFrame();
+    expect(c.tia.revision).toBe('standard');
+  });
+
+  it('a program scanning the keypad sees the pressed key; state survives a savestate', () => {
+    // Row 1 (keys 4 5 6) of the left port driven low; the result of INPT1 (middle column) to RAM.
+    const rom = assemble(`
+        org $F000
+start:  lda #$F0
+        sta SWACNT
+        lda #$DF
+        sta SWCHA
+        ldx #0
+.wait:  dex
+        bne .wait
+        lda INPT1
+        sta $80
+        lda INPT4
+        sta $81
+        jmp start
+        org $FFFC
+        .word start
+        .word start
+`);
+    const c = new Console(rom);
+    c.input.controller[0] = 'keypad';
+    c.input.keypad[0][4] = true; // '5': row 1, middle column
+    for (let i = 0; i < 2; i++) c.runFrame();
+    expect(c.riot.ram[0] & 0x80).toBe(0);
+    expect(c.riot.ram[1] & 0x80).toBe(0x80);
+    const s = c.saveState();
+    const d = new Console(rom);
+    d.input.controller[0] = 'keypad';
+    d.input.keypad[0][4] = true;
+    d.loadState(s);
+    expect(d.saveState()).toEqual(s);
+    c.input.keypad[0][4] = false;
+    c.runFrame();
+    expect(c.riot.ram[0] & 0x80).toBe(0x80);
+  });
+});

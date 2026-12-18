@@ -28,11 +28,18 @@
  * Collisions latch on every clock, HBLANK and comb included (the playfield is dark there); only
  * VBLANK gates the latch matrix. The model follows the hardware-verified missingno-vcs-tests and
  * the MIT-licensed missingno core that was aligned with them.
+ *
+ * `revision` selects a chip variant (tia/revisions.ts): late registers use their own delay table,
+ * late VDEL swaps are queued as internal entries, and the phase variants turn merged stuffs of an
+ * object class into plain edges. None of this touches the per-clock path of 'standard'.
+ * INPT0-5 for the controllers other than joystick and paddles come from controllers.ts.
  */
 import {
   LINE_PIXELS, MAX_LINES,
-  type InputState, type StateReader, type StateWriter, type Stateful, type VideoFrame,
+  type InputState, type StateReader, type StateWriter, type Stateful, type TiaRevision, type VideoFrame,
 } from './types';
+import { Controllers, lightSensed } from './controllers';
+import { TIA_QUIRKS } from './tia/revisions';
 import { AudioChannel, AudioOutput, MIX_TABLE } from './tia/audio';
 import { Bar, edgesToDecode, Player } from './tia/objects';
 import { objectPosition, READ_REG_NAMES, WRITE_REG_NAMES, type TiaDebug } from './tia/debug';
@@ -50,6 +57,8 @@ const GRP0 = 0x1b, GRP1 = 0x1c, ENAM0 = 0x1d, ENAM1 = 0x1e, ENABL = 0x1f;
 const HMP0 = 0x20, HMP1 = 0x21, HMM0 = 0x22, HMM1 = 0x23, HMBL = 0x24;
 const VDELP0 = 0x25, VDELP1 = 0x26, VDELBL = 0x27, RESMP0 = 0x28, RESMP1 = 0x29;
 const HMOVE = 0x2a, HMCLR = 0x2b, CXCLR = 0x2c;
+/** Internal queue entries of the late VDEL swap revisions (not bus addresses). */
+const SWAP_P1 = 0x3d, SWAP_P0 = 0x3e, SWAP_BL = 0x3f;
 
 /** Colour clocks between a write and its effect (0 = immediate). */
 const DELAY = new Uint8Array(64);
@@ -67,6 +76,17 @@ DELAY[RESMP0] = DELAY[RESMP1] = 1;
 DELAY[HMCLR] = 1;
 DELAY[CXCLR] = 1;
 DELAY[AUDC0] = DELAY[AUDC1] = DELAY[AUDF0] = DELAY[AUDF1] = DELAY[AUDV0] = DELAY[AUDV1] = 1;
+
+/** Write delays of a TIA revision (tia/revisions.ts): the standard table, or a copy with the late registers. */
+function delayTable(rev: TiaRevision): Uint8Array {
+  const q = TIA_QUIRKS[rev];
+  if (!q.pfBits && !q.pfColor && !q.bkColor) return DELAY;
+  const t = DELAY.slice();
+  if (q.pfBits) t[PF0] = t[PF1] = t[PF2] = DELAY[PF0] + 1;
+  if (q.pfColor) t[COLUPF] = 1;
+  if (q.bkColor) t[COLUBK] = 1;
+  return t;
+}
 
 // Object bits in the per-pixel mask
 const B_P0 = 1, B_M0 = 2, B_P1 = 4, B_M1 = 8, B_BL = 16, B_PF = 32;
@@ -149,6 +169,15 @@ export class Tia implements Stateful {
   readonly audio = new AudioOutput();
 
   private readonly input: InputState;
+  /** Controller port logic shared with the RIOT (keypad columns). */
+  private readonly ctl: Controllers;
+  private rev: TiaRevision = 'standard';
+  /** Write delays of the selected revision. */
+  private delay: Uint8Array = DELAY;
+  /** Objects (bit i) whose HMOVE stuffs in the visible part are separate edges (inverted phase revisions). */
+  private phaseInv = 0;
+  /** Late VDEL swap: bit 0 players, bit 1 ball. */
+  private lateSwap = 0;
   private readonly bufA: VideoFrame = { pixels: new Uint8Array(FRAME_BYTES), lines: 0, number: 0 };
   private readonly bufB: VideoFrame = { pixels: new Uint8Array(FRAME_BYTES), lines: 0, number: 0 };
   private done: VideoFrame = this.bufA;
@@ -241,9 +270,21 @@ export class Tia implements Stateful {
   /** Last written value of every write register (debugger). */
   private readonly regs = new Uint8Array(0x2d);
 
-  constructor(input: InputState) {
+  constructor(input: InputState, controllers?: Controllers) {
     this.input = input;
+    this.ctl = controllers ?? new Controllers(input);
     this.reset();
+  }
+
+  /** Chip revision; switchable at any time (not part of savestates, like the console's wiring). */
+  get revision(): TiaRevision { return this.rev; }
+  set revision(rev: TiaRevision) {
+    const q = TIA_QUIRKS[rev];
+    if (!q) throw new Error(`Unknown TIA revision: ${String(rev)}`);
+    this.rev = rev;
+    this.delay = delayTable(rev);
+    this.phaseInv = (q.playerPhase ? 3 : 0) | (q.missilePhase ? 12 : 0) | (q.ballPhase ? 16 : 0);
+    this.lateSwap = (q.playerSwap ? 1 : 0) | (q.ballSwap ? 2 : 0);
   }
 
   get rdy(): boolean { return this.rdyFlag; }
@@ -439,27 +480,27 @@ export class Tia implements Stateful {
     let merge = this.mergeMask;
     if (mv & 1) {
       if (cap[0] === r) mv &= ~1;
-      else if (!merged) this.p0.tick(clk);
+      else if (!merged || (this.phaseInv & 1) !== 0) this.p0.tick(clk);
       else if (this.p0.mergeFires() && !this.p0.mergeBlocked()) merge |= 1;
     }
     if (mv & 2) {
       if (cap[1] === r) mv &= ~2;
-      else if (!merged) this.p1.tick(clk);
+      else if (!merged || (this.phaseInv & 2) !== 0) this.p1.tick(clk);
       else if (this.p1.mergeFires() && !this.p1.mergeBlocked()) merge |= 2;
     }
     if (mv & 4) {
       if (cap[2] === r) mv &= ~4;
-      else if (!merged) this.m0.tick(clk);
+      else if (!merged || (this.phaseInv & 4) !== 0) this.m0.tick(clk);
       else if (this.m0.mergeFires()) merge |= 4;
     }
     if (mv & 8) {
       if (cap[3] === r) mv &= ~8;
-      else if (!merged) this.m1.tick(clk);
+      else if (!merged || (this.phaseInv & 8) !== 0) this.m1.tick(clk);
       else if (this.m1.mergeFires()) merge |= 8;
     }
     if (mv & 16) {
       if (cap[4] === r) mv &= ~16;
-      else if (!merged) this.bl.tick(clk);
+      else if (!merged || (this.phaseInv & 16) !== 0) this.bl.tick(clk);
       else if (this.bl.mergeFires()) merge |= 16;
     }
     this.moving = mv;
@@ -508,7 +549,7 @@ export class Tia implements Stateful {
     this.combArmed = false;
     this.release = RELEASE;
     this.rdyPending = true;
-    if (this.latchMode) this.sampleFireLatches();
+    if (this.latchMode) this.sampleFireLatches(true);
     if (this.vsyncEnded || this.row + 1 >= MAX_LINES) this.finishFrame();
     else {
       this.row++;
@@ -583,11 +624,22 @@ export class Tia implements Stateful {
       case RESM0: this.wakeOne(2); this.m0.kill(); this.m0.plant(); break;
       case RESM1: this.wakeOne(3); this.m1.kill(); this.m1.plant(); break;
       case RESBL: this.wakeOne(4); this.bl.kill(); this.bl.plant(); break;
-      case GRP0: this.p0.grpNew = v; this.p1.grpOld = this.p1.grpNew; break;
-      case GRP1:
-        this.p1.grpNew = v; this.p0.grpOld = this.p0.grpNew;
-        this.bl.enOld = this.bl.enNew; this.bl.updateEnable();
+      case GRP0:
+        this.p0.grpNew = v;
+        if ((this.lateSwap & 1) !== 0) this.enqueue(SWAP_P1, 0, 1); else this.p1.grpOld = this.p1.grpNew;
         break;
+      case GRP1:
+        this.p1.grpNew = v;
+        if ((this.lateSwap & 1) !== 0) this.enqueue(SWAP_P0, 0, 1); else this.p0.grpOld = this.p0.grpNew;
+        if ((this.lateSwap & 2) !== 0) this.enqueue(SWAP_BL, 0, 1);
+        else { this.bl.enOld = this.bl.enNew; this.bl.updateEnable(); }
+        break;
+      case SWAP_P1: this.p1.grpOld = this.p1.grpNew; break;
+      case SWAP_P0: this.p0.grpOld = this.p0.grpNew; break;
+      case SWAP_BL: this.bl.enOld = this.bl.enNew; this.bl.updateEnable(); break;
+      // Only delayed by the late colour revisions.
+      case COLUPF: this.colors[C_PF] = v & 0xfe; break;
+      case COLUBK: this.colors[C_BK] = v & 0xfe; break;
       case ENAM0: this.m0.enabled = (v & 2) !== 0; this.m0.updateEnable(); break;
       case ENAM1: this.m1.enabled = (v & 2) !== 0; this.m1.updateEnable(); break;
       case ENABL: this.bl.enNew = (v & 2) !== 0; this.bl.updateEnable(); break;
@@ -631,7 +683,7 @@ export class Tia implements Stateful {
     addr &= 0x3f;
     value &= 0xff;
     if (addr < 0x2d) this.regs[addr] = value;
-    const d = DELAY[addr];
+    const d = this.delay[addr];
     if (d !== 0) {
       // The decoded RESPx / RESMx strobe level rises a clock before this write lands and holds
       // the START decode until the plant: a wrap in the clock just run is retracted.
@@ -652,7 +704,16 @@ export class Tia implements Stateful {
         // 73 cycles + STA WSYNC fit into one line.
         if (this.hp !== 0) { this.rdyFlag = false; this.rdyPending = false; }
         break;
-      case RSYNC: this.hp = 225; break;
+      case RSYNC: {
+        // The line wraps 3 clocks after the write (clocks 225..227 follow). RSYNC's decoded level
+        // withholds the audio commit clock and the restart supplies it, so a commit slot (37 / 149)
+        // that falls in the cut-off tail or within 3 clocks after the wrap still lands, at the
+        // restart (missingno's N2057 analysis; the exact window boundary is not hardware-verified).
+        const h = this.hp;
+        if ((h >= 32 && h <= 37) || (h >= 144 && h <= 149)) this.audioPhase1();
+        this.hp = 225;
+        break;
+      }
       case COLUP0: this.colors[C_P0] = value & 0xfe; break;
       case COLUP1: this.colors[C_P1] = value & 0xfe; break;
       case COLUPF: this.colors[C_PF] = value & 0xfe; break;
@@ -687,10 +748,10 @@ export class Tia implements Stateful {
       const bits = (this.cx >> (addr * 2)) & 3;
       return addr === 6 ? (openBus & 0x7f) | ((bits & 2) << 6) : (openBus & 0x3f) | (bits << 6);
     }
-    if (addr < 12) return (openBus & 0x7f) | (this.paddleHigh(addr - 8) ? 0x80 : 0);
+    if (addr < 12) return (openBus & 0x7f) | (this.potHigh(addr - 8) ? 0x80 : 0);
     if (addr < 14) {
       const port = addr - 12;
-      const pressed = this.firePressed(port);
+      const pressed = this.triggerLow(port, false);
       let high: boolean;
       if (this.latchMode) {
         if (port === 0) { if (pressed && live) this.fireLatch0 = false; high = this.fireLatch0 && !pressed; }
@@ -701,13 +762,37 @@ export class Tia implements Stateful {
     return openBus;
   }
 
-  private firePressed(port: number): boolean {
-    return this.input.controller[port] === 'joystick' && this.input.joystick[port].fire;
+  /**
+   * INPT4/5 pin pulled low by the controller (controllers.ts). `whole`: at the end of a line, the
+   * light gun reports whether the beam lit its spot anywhere on that line (for the latch).
+   */
+  private triggerLow(port: number, whole: boolean): boolean {
+    const i = this.input;
+    switch (i.controller[port]) {
+      case 'joystick': return i.joystick[port].fire;
+      case 'driving': return i.driving[port].fire;
+      case 'trackball': case 'mouseST': case 'mouseAmiga': return i.trackball[port].fire;
+      case 'keypad': return this.ctl.keypadTriggerLow(port);
+      case 'lightgun': {
+        const g = i.lightgun[port];
+        return lightSensed(g.x, g.y, this.row, this.hp - 68, this.pixels, this.rowBase, whole);
+      }
+      default: return false;
+    }
   }
 
-  private sampleFireLatches(): void {
-    if (this.firePressed(0)) this.fireLatch0 = false;
-    if (this.firePressed(1)) this.fireLatch1 = false;
+  private sampleFireLatches(whole = false): void {
+    if (this.triggerLow(0, whole)) this.fireLatch0 = false;
+    if (this.triggerLow(1, whole)) this.fireLatch1 = false;
+  }
+
+  /** INPT0-3: paddles charge the pot capacitor; a keypad drives its columns (controllers.ts). */
+  private potHigh(i: number): boolean {
+    const port = i >> 1;
+    if (this.input.controller[port] === 'keypad') {
+      return this.ctl.keypadPotHigh(port, i & 1, this.dump, (this.clk - this.dumpRelease) / 3);
+    }
+    return this.paddleHigh(i);
   }
 
   /** INPT0-3: capacitor charged past the threshold. */

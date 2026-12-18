@@ -13,8 +13,20 @@
  * The audio clock runs twice per scanline in two phases (see Tia): phase 0 compares the divider
  * and latches the shift decisions from the pre-clock state, phase 1 loads the divider and shifts.
  *
- * Structure and decodes follow the TIA schematics as modelled by Stella's AudioChannel and the
- * MIT-licensed missingno core; the lock-state escapes are not verified on hardware.
+ * Structure and decodes follow the TIA schematics as modelled by the MIT-licensed missingno core
+ * (tia/audio.rs, node numbers there), checked rule by rule against it:
+ *  - power-on: the contents are indeterminate on the chip; noise 11111 / pulse 0000 / divider 0 is
+ *    the AUDC=0 rest state that any state drains to, so it is the only choice that cannot be told
+ *    apart from a console that idled with AUDC=0.
+ *  - lock-state escapes: the all-zero noise register reloads a 1 (in the 9 bit chain only together
+ *    with the all-ones pulse register), and the poly4 / divide-by-3 feedbacks leave their stuck
+ *    states. These come from the decapped netlist and are not verified on hardware; they only
+ *    matter for states that normal waveforms never reach (after an AUDC switch).
+ *  - AUDC written between the phases: phase 0 latches enable, noise feedback, tap and pulse
+ *    advance with the old AUDC; phase 1 picks the pulse feedback (and the AUDC=0 grounding) with
+ *    the new one, as the commit stage reads the register live.
+ *  - mixing: see MIX_TABLE (identical to missingno's summing node).
+ *  - RSYNC: see Tia.write (a commit cut off by the restart lands at the restart).
  */
 import type { StateReader, StateWriter } from '../types';
 
@@ -56,7 +68,8 @@ export class AudioOutput {
  * Non-linear mix of the two 4 bit volumes. Both audio pins are tied to one pull-up resistor and
  * each volume bit sinks current through a binary weighted leg (LSB leg about 30 times the
  * pull-up), so only the sum s of both volumes counts and the level saturates:
- * f(s) = s / (s + 30), normalised so f(30) = 1. (The same constant as Stella's mixing table.)
+ * f(s) = s / (s + 30), normalised so f(30) = 1: the LSB leg is 30 kOhm against a 1 kOhm board
+ * pull-up (missingno's resistor values), so one channel at full volume reaches 2/3 of full scale.
  */
 const MIX_K = 30;
 export const MIX_TABLE: Float32Array = (() => {

@@ -23,6 +23,19 @@
  * if `mergeFires()` (and, for players, not `mergeBlocked()`); the stretched pulse then subsumes
  * the object's next regular edge. The rules are hardware measurements (missingno-vcs-tests,
  * collision/merge-delivery*, tia-timing/hmove-stuck-*), following the MIT-licensed missingno core.
+ *
+ * Cases the suite does not measure, and what they rest on (a throw-away lockstep comparison against
+ * a re-derivation of missingno's counter / player / missile / ball / motion rules found no
+ * difference in 1000 random 60-line programs with 4x players, double strobes and RESMP):
+ *  - 4x players: the merged stuff takes the class gate (phase 3) only, beyond the lead/lag stages.
+ *    The 2x odd-cell grant comes from the divide-by-2 stretch stage, which has no 4x counterpart
+ *    in the netlist (single mask leg); on the console every candidate 4x clause renders alike.
+ *  - Double strobes: a second RESxx while the first is still pending raises the hold again
+ *    (retract) and plants again; a START already caught rides through both plants. A second HMOVE
+ *    restarts the SEC shift (and the comb countdown) without clearing running latches; a strobe
+ *    coinciding with H@2 is not sampled by it.
+ *  - A missile START still in its lead when RESMx plants would go back into the pending latch,
+ *    but the kill that precedes the plant always clears that lead first, so it never happens.
  */
 import type { StateReader, StateWriter } from '../types';
 

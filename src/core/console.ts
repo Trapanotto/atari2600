@@ -2,19 +2,22 @@ import { Cpu6507 } from './cpu';
 import { Riot } from './riot';
 import { Tia } from './tia';
 import { createCartridge } from './cart';
+import { Controllers } from './controllers';
 import {
   CPU_HZ, StateReader, StateWriter, createInputState,
-  type Bus, type Cartridge, type InputState, type MapperType, type Region, type VideoFrame,
+  type Bus, type Cartridge, type InputState, type MapperType, type Region, type TiaRevision, type VideoFrame,
 } from './types';
 
 const STATE_MAGIC = 0x41323653; // "A26S"
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 
 export interface ConsoleOptions {
   /** Omit for auto-detection. */
   mapper?: MapperType;
   region?: Region;
   input?: InputState;
+  /** TIA chip revision (default 'standard'); can be changed later through `tia.revision`. */
+  tiaRevision?: TiaRevision;
 }
 
 /** Wires CPU, TIA, RIOT and cartridge together at colour clock granularity. */
@@ -24,6 +27,8 @@ export class Console implements Bus {
   readonly riot: Riot;
   readonly cart: Cartridge;
   readonly input: InputState;
+  /** Controller port logic shared by TIA and RIOT (state saved with the RIOT). */
+  readonly controllers: Controllers;
   region: Region;
   /** PCs (13 bit) at which runFrame stops before the instruction executes. */
   readonly breakpoints = new Set<number>();
@@ -38,8 +43,10 @@ export class Console implements Bus {
     this.region = options.region ?? 'NTSC';
     this.input = options.input ?? createInputState();
     this.cart = createCartridge(rom, options.mapper);
-    this.tia = new Tia(this.input);
-    this.riot = new Riot(this.input);
+    this.controllers = new Controllers(this.input);
+    this.tia = new Tia(this.input, this.controllers);
+    this.tia.revision = options.tiaRevision ?? 'standard';
+    this.riot = new Riot(this.input, this.controllers);
     this.cpu = new Cpu6507(this);
     this.romHash = fnv1a(rom);
     this.reset();

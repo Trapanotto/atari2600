@@ -12,6 +12,8 @@ export interface PadState {
   select: boolean; reset: boolean; rewind: boolean;
   /** Dead-zone corrected axes for paddles: left stick X and right stick X, -1..1. */
   axisA: number; axisB: number;
+  /** Dead-zone corrected left stick Y (+1 = down), for trackball and mice. */
+  axisY: number;
 }
 
 /** Radial/linear dead zone for a single axis: 0 inside, rescaled so the output still reaches +-1. */
@@ -63,6 +65,6 @@ export function readPad(pad: PadLike): PadState {
     fire: btn(0) || btn(2) || btn(7),
     fire2: btn(1) || btn(3),
     select: btn(8), reset: btn(9), rewind: btn(4),
-    axisA: applyDeadZone(ax(0)), axisB: applyDeadZone(ax(2)),
+    axisA: applyDeadZone(ax(0)), axisB: applyDeadZone(ax(2)), axisY: applyDeadZone(ax(1)),
   };
 }

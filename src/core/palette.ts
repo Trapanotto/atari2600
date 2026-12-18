@@ -26,7 +26,15 @@ const NTSC_COLOURS: readonly number[] = [
   0x482c00, 0x694d14, 0x866a26, 0xa28638, 0xbb9f47, 0xd2b656, 0xe8cc63, 0xfce070,
 ];
 
-/** Commonly used PAL TIA palette, one row per hue, luma ascending. Hues 0, 1, E and F are grey. */
+/**
+ * Commonly used PAL TIA palette, one row per hue, luma ascending. Hues 0, 1, E and F are grey
+ * and identical: the PAL TIA sends no colour for them, and its luminance depends on the luma bits
+ * only. (missingno's reference palette makes luma 0 of hues 1, E and F a dark grey 0b0b0b against
+ * black for hue 0, which is why tia-render/colors_pal differs in those three lines. The real-console
+ * capture colors_pal_capture.png of the suite shows those lines indistinguishable from the black of
+ * hue 0 and of the blanking (about 0/1.4/0 in all of them, while luma 1 already reads about 15-20),
+ * so the identical rows stay; the capture's black level may be clipped, which is the remaining doubt.)
+ */
 const PAL_COLOURS: readonly number[] = [
   0x000000, 0x2b2b2b, 0x525252, 0x767676, 0x979797, 0xb6b6b6, 0xd2d2d2, 0xececec,
   0x000000, 0x2b2b2b, 0x525252, 0x767676, 0x979797, 0xb6b6b6, 0xd2d2d2, 0xececec,

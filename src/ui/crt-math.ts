@@ -94,3 +94,13 @@ export function sharpBilinear(p: number, w: number): number {
   const wr = Math.min(1, Math.max(0, (p - b) / ww + 0.5));
   return b - 0.5 + wr;
 }
+
+/**
+ * Barrel warp of the CRT shader (`c *= 1.0 + uCurve * vec2(c.y * c.y, c.x * c.x)` on c = uv * 2 - 1).
+ * Maps a position on the screen (fractions 0..1, y down) to the texture coordinate shown there, which is
+ * what a light gun aimed at that position sees. Outside 0..1 the shader draws black.
+ */
+export function crtWarp(u: number, v: number, curvature: number): [number, number] {
+  const cx = u * 2 - 1, cy = v * 2 - 1;
+  return [(cx * (1 + curvature * cy * cy)) * 0.5 + 0.5, (cy * (1 + curvature * cx * cx)) * 0.5 + 0.5];
+}

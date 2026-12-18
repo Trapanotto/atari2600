@@ -2,6 +2,27 @@
 
 export const MAX_STATE_BYTES = 4 * 1024 * 1024;
 
+/** Largest ROM file accepted: 512 KB cartridges plus a header, Supercharger tapes (multiples of 8448 bytes) and some slack. */
+export const MAX_ROM_BYTES = 1024 * 1024;
+
+/** Size of one Supercharger load. */
+export const SUPERCHARGER_LOAD = 8448;
+
+/**
+ * Turns an exception thrown by the core while running into a message for the user (German, no stack).
+ * The original text is appended because it names the cause precisely.
+ */
+export function describeCoreError(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  const tech = msg ? ` (${msg})` : '';
+  if (/budget|instruction limit|too many instructions|step limit|infinite loop|runaway|Endlosschleife/i.test(msg)) {
+    return `Das ARM-Programm des Moduls hat sein Befehlsbudget überschritten, vermutlich wegen einer Endlosschleife oder nicht unterstützter Befehle. Die Emulation wurde angehalten.${tech}`;
+  }
+  if (/arm|thumb/i.test(msg)) return `Der ARM-Prozessor des Moduls ist auf einen Fehler gelaufen. Die Emulation wurde angehalten.${tech}`;
+  if (e instanceof RangeError) return `Interner Bereichsfehler im Emulator. Die Emulation wurde angehalten.${tech}`;
+  return `Die Emulation wurde wegen eines Fehlers angehalten.${tech}`;
+}
+
 /** Turns the (English) errors of Console.loadState into a message for the user. */
 export function describeStateError(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
@@ -24,7 +45,7 @@ export function stateFileName(romName: string): string {
 /** Quick plausibility check of a ROM file before it is handed to the cartridge detection. */
 export function sniffRomProblem(bytes: Uint8Array, name: string): string | null {
   if (bytes.length === 0) return `„${name}“ ist leer.`;
-  if (bytes.length > 1024 * 1024) return `„${name}“ ist mit ${(bytes.length / 1024).toFixed(0)} KB zu groß für ein Atari-2600-Modul.`;
+  if (bytes.length > MAX_ROM_BYTES) return `„${name}“ ist mit ${(bytes.length / 1024).toFixed(0)} KB zu groß für ein Atari-2600-Modul (höchstens ${MAX_ROM_BYTES / 1024} KB).`;
   if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 3 || bytes[2] === 5 || bytes[2] === 7) && (bytes[3] === 4 || bytes[3] === 6 || bytes[3] === 8)) {
     return 'ZIP-Archive werden nicht unterstützt. Bitte die ROM-Datei zuerst entpacken.';
   }

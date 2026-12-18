@@ -45,6 +45,7 @@
             <div class="dpad" data-touch="dpad" role="group" aria-label="Steuerkreuz"><span></span></div>
             <button type="button" class="fire" data-touch="fire" aria-label="Feuer">Feuer</button>
           </div>
+          <div class="keypads" id="keypads" aria-label="Tastenfelder" hidden></div>
         </div>
 
         <div class="panel" role="group" aria-label="Konsolen-Schalter">
@@ -90,6 +91,20 @@
               <option value="SECAM">SECAM (50 Hz)</option>
             </select>
           </div>
+          <div class="field-row">
+            <label for="ctlSelect0">Controller links</label>
+            <select id="ctlSelect0" disabled></select>
+          </div>
+          <div class="field-row">
+            <label for="ctlSelect1">Controller rechts</label>
+            <select id="ctlSelect1" disabled></select>
+          </div>
+          <div class="field-row">
+            <label for="tiaSelect">TIA-Revision</label>
+            <select id="tiaSelect" disabled></select>
+          </div>
+          <p class="muted small-print" id="prefNote">Controller und TIA-Revision werden für dieses Modul gemerkt.</p>
+          <p class="warn" id="keyConflict" role="status" hidden></p>
           <p class="error" id="errorBox" role="alert" hidden></p>
         </section>
 
@@ -141,10 +156,11 @@
 
       <fieldset>
         <legend>Eingabe</legend>
-        <label class="field-row">Linker Anschluss
-          <select data-setting="controllers.0"><option value="joystick">Joystick</option><option value="paddles">Paddles</option><option value="none">Nichts</option></select></label>
-        <label class="field-row">Rechter Anschluss
-          <select data-setting="controllers.1"><option value="joystick">Joystick</option><option value="paddles">Paddles</option><option value="none">Nichts</option></select></label>
+        <p class="muted small-print">Die Anschlüsse hier gelten für Module ohne eigene Wahl. Pro Modul wählst du sie im Bereich „Modul“.</p>
+        <label class="field-row">Standard links
+          <select data-setting="controllers.0" data-fill="controllers"></select></label>
+        <label class="field-row">Standard rechts
+          <select data-setting="controllers.1" data-fill="controllers"></select></label>
         <label class="check"><input type="checkbox" data-setting="gamepad"> Gamepads verwenden</label>
         <label class="field-row">Touch-Steuerung
           <select data-setting="touch"><option value="auto">Automatisch</option><option value="on">Immer</option><option value="off">Aus</option></select></label>
@@ -152,19 +168,49 @@
           <select data-setting="touchPort" data-number="true"><option value="0">linken Anschluss</option><option value="1">rechten Anschluss</option></select></label>
       </fieldset>
 
-      <fieldset>
+      <fieldset data-needs="paddles">
         <legend>Paddles</legend>
-        <p class="muted small-print">Paddle 1 und 2 gehören zum linken, Paddle 3 und 4 zum rechten Anschluss (oben „Paddles“ wählen). Tasten: linker Joystick (Pfeile) dreht Paddle 1 mit Links/Rechts und Paddle 2 mit Hoch/Runter, rechter Joystick (W A S D) entsprechend Paddle 3 und 4. Alles wirkt gleichzeitig, so kann eine Person mit der Maus und die andere mit Tasten oder Gamepad spielen.</p>
+        <p class="muted small-print">Paddle 1 und 2 gehören zum linken, Paddle 3 und 4 zum rechten Anschluss. Tasten: linker Joystick (Pfeile) dreht Paddle 1 mit Links/Rechts und Paddle 2 mit Hoch/Runter, rechter Joystick (W A S D) entsprechend Paddle 3 und 4. Alles wirkt gleichzeitig, so kann eine Person mit der Maus und die andere mit Tasten oder Gamepad spielen.</p>
         <label class="check"><input type="checkbox" data-setting="mouse" data-on="paddle" data-off="off"> Maus als Paddle</label>
         <label class="field-row">Maus steuert
           <select data-setting="mousePaddle" data-number="true"><option value="0">Automatisch (erstes Paddle)</option><option value="1">Paddle 1</option><option value="2">Paddle 2</option><option value="3">Paddle 3</option><option value="4">Paddle 4</option></select></label>
-        <label class="check"><input type="checkbox" data-setting="pointerLock"> Mauszeiger beim Spielen einfangen (Esc gibt ihn frei)</label>
         <label class="field-row">Gamepad 1 steuert
           <select data-setting="padPaddles.0"><option value="12">Paddle 1 (linker Stick) und 2 (rechter Stick)</option><option value="34">Paddle 3 und 4</option><option value="1">nur Paddle 1</option><option value="2">nur Paddle 2</option><option value="3">nur Paddle 3</option><option value="4">nur Paddle 4</option><option value="off">kein Paddle</option></select></label>
         <label class="field-row">Gamepad 2 steuert
           <select data-setting="padPaddles.1"><option value="34">Paddle 3 (linker Stick) und 4 (rechter Stick)</option><option value="12">Paddle 1 und 2</option><option value="1">nur Paddle 1</option><option value="2">nur Paddle 2</option><option value="3">nur Paddle 3</option><option value="4">nur Paddle 4</option><option value="off">kein Paddle</option></select></label>
         <label class="check"><input type="checkbox" data-setting="paddleInvert"> Paddle-Richtung umkehren</label>
         <label class="range">Paddle-Tastentempo <input type="range" min="0.2" max="4" step="0.1" data-setting="paddleKeySpeed"></label>
+      </fieldset>
+
+      <fieldset data-needs="driving">
+        <legend>Driving Controller</legend>
+        <p class="muted small-print">Rechts und Links (Taste, Steuerkreuz oder linker Stick) drehen im Uhrzeigersinn und dagegen. Der Stick dreht proportional zum Ausschlag.</p>
+        <label class="range">Höchsttempo (Umdrehungen/s) <input type="range" min="0.5" max="3" step="0.1" data-setting="drivingSpeed"></label>
+        <label class="check"><input type="checkbox" data-setting="drivingMouse"> Maus dreht den Regler (seitwärts bewegen)</label>
+      </fieldset>
+
+      <fieldset data-needs="paddles relative driving">
+        <legend>Maus</legend>
+        <label class="check"><input type="checkbox" data-setting="pointerLock"> Mauszeiger beim Spielen einfangen (Esc gibt ihn frei)</label>
+        <label class="range" data-needs="relative driving">Empfindlichkeit <input type="range" min="0.2" max="4" step="0.1" data-setting="mouseSensitivity"></label>
+        <p class="muted small-print" data-needs="relative">Trackball und Mäuse: Bewegung über dem Bild, Klick = Feuer. Das Einfangen des Mauszeigers wird empfohlen, sonst stoppt die Bewegung am Bildrand. Alternativ: Pfeiltasten oder linker Stick.</p>
+      </fieldset>
+
+      <fieldset data-needs="lightgun">
+        <legend>Lightgun</legend>
+        <p class="muted small-print">Mit dem Mauszeiger (Fadenkreuz) oder dem Finger aufs Bild zielen, Klick oder Tippen drückt ab. Außerhalb des Bildes zeigt die Pistole ins Leere. Funktioniert auch bei gewölbter CRT-Darstellung.</p>
+      </fieldset>
+
+      <fieldset data-needs="keypad">
+        <legend>Tastenfeld</legend>
+        <p class="muted small-print">Die Tasten stehen als Tastenfeld unter dem Bild zum Anklicken oder Antippen bereit (mehrere gleichzeitig möglich). Die Tastaturbelegung steht unten unter „Tastenbelegung“.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Chip (TIA)</legend>
+        <label class="field-row">Standard-Revision
+          <select data-setting="tiaRevision" data-fill="tia"></select></label>
+        <p class="muted small-print">Nur für Module nötig, die auf einem anderen Chip-Verhalten beruhen. Pro Modul im Bereich „Modul“ wählbar; Änderungen wirken sofort.</p>
       </fieldset>
 
       <fieldset>

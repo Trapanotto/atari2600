@@ -17,7 +17,12 @@ export interface Stateful {
 
 export type MapperType =
   | '2K' | '4K' | 'CV' | 'F8' | 'F8SC' | 'F6' | 'F6SC' | 'F4' | 'F4SC'
-  | 'FA' | 'FE' | 'E0' | 'E7' | '3F' | '3E' | 'UA' | 'DPC';
+  | 'FA' | 'FE' | 'E0' | 'E7' | '3F' | '3E' | 'UA' | 'DPC'
+  // Supercharger tape images, rarer boards and homebrew formats
+  | 'AR' | '3E+' | 'DF' | 'DFSC' | 'BF' | 'BFSC' | 'EF' | 'EFSC' | 'F0' | 'FC' | 'SB' | 'WD' | 'WF8'
+  | 'X07' | 'MDM' | 'JANE' | '03E0' | '0840' | '0FA0'
+  // ARM boards (Harmony/Melody)
+  | 'DPC+' | 'CDF';
 
 export interface Cartridge extends Stateful {
   readonly type: MapperType;
@@ -59,7 +64,16 @@ export const VIEWPORT: Record<Region, { start: number; height: number }> = {
 
 export const CPU_HZ: Record<Region, number> = { NTSC: 1193182, PAL: 1182298, SECAM: 1187500 };
 
-export type ControllerType = 'joystick' | 'paddles' | 'none';
+export type ControllerType =
+  | 'joystick' | 'paddles' | 'driving' | 'keypad'
+  | 'trackball' /* CX22/CX80 */ | 'mouseST' | 'mouseAmiga' | 'lightgun' /* XG-1 */ | 'none';
+
+/** Keypad key order in InputState.keypad. */
+export const KEYPAD_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'] as const;
+
+/** Behaviour of the TIA chip revision; 'standard' matches the externally verified model. See TIA_REVISIONS in tia/revisions.ts. */
+export type TiaRevision =
+  | 'standard' | 'koolaidman' | 'cosmicark' | 'pesco' | 'quickstep' | 'matchie' | 'indy500' | 'heman';
 
 /** Live input state. The UI mutates it; RIOT and TIA read it at the moment of a register access. */
 export interface InputState {
@@ -68,6 +82,14 @@ export interface InputState {
   joystick: [JoystickState, JoystickState];
   /** Four paddles. position 0 (fully clockwise, fast charge) .. 1 (fully counter-clockwise). */
   paddle: { position: number; fire: boolean }[];
+  /** Driving controller per port: detent counter (any integer, +1 = one of 16 clicks per turn clockwise). */
+  driving: [{ position: number; fire: boolean }, { position: number; fire: boolean }];
+  /** Pressed keys per port, indexed like KEYPAD_KEYS. */
+  keypad: [boolean[], boolean[]];
+  /** Trackball or mouse per port: absolute motion counters in quadrature counts (+x = right, +y = down). */
+  trackball: [TrackballState, TrackballState];
+  /** Light gun aim per port: x = visible pixel 0..159, y = row of VideoFrame; off screen = outside that range. */
+  lightgun: [{ x: number; y: number; fire: boolean }, { x: number; y: number; fire: boolean }];
   reset: boolean;
   select: boolean;
   /** true = colour, false = black & white */
@@ -77,12 +99,18 @@ export interface InputState {
 }
 export interface JoystickState { up: boolean; down: boolean; left: boolean; right: boolean; fire: boolean }
 
+export interface TrackballState { x: number; y: number; fire: boolean }
+
 export function createInputState(): InputState {
   const j = (): JoystickState => ({ up: false, down: false, left: false, right: false, fire: false });
   return {
     controller: ['joystick', 'joystick'],
     joystick: [j(), j()],
     paddle: [0, 1, 2, 3].map(() => ({ position: 0.5, fire: false })),
+    driving: [{ position: 0, fire: false }, { position: 0, fire: false }],
+    keypad: [KEYPAD_KEYS.map(() => false), KEYPAD_KEYS.map(() => false)],
+    trackball: [{ x: 0, y: 0, fire: false }, { x: 0, y: 0, fire: false }],
+    lightgun: [{ x: -1, y: -1, fire: false }, { x: -1, y: -1, fire: false }],
     reset: false,
     select: false,
     color: true,
