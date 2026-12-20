@@ -1,8 +1,12 @@
 // Runs external accuracy tests that are not part of this repository (tests/external is git-ignored):
 //   sst/NN.part      first bytes of SingleStepTests/65x02 6502/v1/NN.json (per-cycle bus traces)
 //   missingno/...    prebuilt ROMs of ajoneil/missingno-vcs-tests (self tests and reference images)
-// Usage: node scripts/external-tests.mjs [sst|vcs] [filter]
+//   6502ts/...       TIA test ROMs of the 6502.ts project, compared frame by frame against the 6502.ts
+//                    emulator (MIT, not a dependency: REF_6502TS=<path to the 6502.ts package> or
+//                    tests/external/ref6502ts/node_modules/6502.ts)
+// Usage: node scripts/external-tests.mjs [sst|vcs|ts] [filter]
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { runnerImport } from 'vite';
@@ -13,7 +17,9 @@ const load = async (file) => (await runnerImport(join(root, file), { root, confi
 const [, , which = 'all', filter = ''] = process.argv;
 let failed = 0;
 
-if (which !== 'vcs' && existsSync(join(ext, 'sst'))) {
+const run = (mode) => which === 'all' || which === mode;
+
+if (run('sst') && existsSync(join(ext, 'sst'))) {
   const { Cpu6507 } = await load('src/core/cpu.ts');
   const bad = {};
   let total = 0;
@@ -98,7 +104,7 @@ function readPng(path) {
 }
 
 const roms = join(ext, 'missingno-roms');
-if (which !== 'sst' && existsSync(roms)) {
+if (run('vcs') && existsSync(roms)) {
   const { Console } = await load('src/core/console.ts');
   const { getPalette } = await load('src/core/palette.ts');
   const files = readdirSync(roms, { recursive: true }).map((f) => String(f).replaceAll('\\', '/')).filter((f) => f.endsWith('.a26') && f.includes(filter)).sort();
@@ -153,5 +159,76 @@ if (which !== 'sst' && existsSync(roms)) {
   if (byHand.size) console.log('  Von Hand zu wählen: ' + [...byHand].join(', '));
   failed += problems.length;
 }
+/**
+ * 6502.ts ROMs whose picture is expected to differ from the 6502.ts emulator: differing pixels and
+ * why (verdicts against missingno-vcs-tests and the TIA model; see src/core/tia/objects.ts).
+ * Any other count is reported as unexpected.
+ */
+const TS_EXPECTED = {
+  'nusiz_during_draw/player32_8.bin': [92,
+    'undecided: after a 4x -> two-copies switch the stretched main scan still runs when the close copy START '
+    + 'is caught; 6502.ts cuts it there and starts the copy with the 4x lag (START at the decode, deferred size '
+    + 'switch), we keep it until the delivery wrap (pending START latch). No hardware test covers overlapping scans.'],
+  'starfield/starfield.bin': [341,
+    '6502.ts clocks the HMOVE step train at hpos = 0 mod 4; missingno-vcs-tests (hmove-stuck-grid, stuck-drift) '
+    + 'pin the steps to H@1 (1 mod 4), so every stuck-latch dot lands one column apart and in the neighbouring residue.'],
+};
+
+const tsDir = join(ext, '6502ts');
+if (run('ts') && existsSync(tsDir)) {
+  const pkg = [process.env.REF_6502TS, join(ext, 'ref6502ts/node_modules/6502.ts')]
+    .find((p) => p && existsSync(join(p, 'lib/machine/stella/Board.js')));
+  if (!pkg) {
+    console.log('6502.ts: Paket nicht gefunden (REF_6502TS=<Pfad zu 6502.ts> oder tests/external/ref6502ts/node_modules/6502.ts), übersprungen');
+  } else {
+    const req = createRequire(join(pkg, 'package.json'));
+    const Board = req('./lib/machine/stella/Board').default;
+    const Config = req('./lib/machine/stella/Config').default;
+    const Factory = req('./lib/machine/stella/cartridge/CartridgeFactory').default;
+    const Surface = req('./lib/video/surface/ArrayBufferSurface').default;
+    const { Console, detectRegion } = await load('src/core/console.ts');
+    const files = readdirSync(tsDir, { recursive: true }).map((f) => String(f).replaceAll('\\', '/'))
+      .filter((f) => f.endsWith('.bin') && f.includes(filter)).sort();
+    const unexpected = [];
+    let same = 0;
+    for (const file of files) {
+      const rom = new Uint8Array(readFileSync(join(tsDir, file)));
+      const region = detectRegion(rom);
+      const config = Config.create({ tvMode: region === 'NTSC' ? 0 : 1, enableAudio: false, randomSeed: 1, emulatePaddles: false, frameStart: -1 });
+      const board = new Board(config, await new Factory().createCartridge(rom));
+      const video = board.getVideoOutput();
+      const W = video.getWidth(), H = video.getHeight();
+      video.setSurfaceFactory(() => Surface.createFromArrayBuffer(W, H, new ArrayBuffer(W * H * 4)));
+      const refFrames = [];
+      video.newFrame.addHandler((s) => { refFrames.push(Uint32Array.from(s.getBuffer())); });
+      board.boot();
+      for (let guard = 0; refFrames.length < 64 && guard < 400; guard++) board.tick(100000);
+      const c = new Console(rom, { region });
+      const ours = [];
+      for (let i = 0; i < 70; i++) { c.runFrame(); if (i >= 56) ours.push(c.frame.pixels.slice()); }
+      // Frame phase and vertical placement differ between the emulators: best match over a few
+      // frames and offsets, colours compared through a consistent mapping.
+      const best = { diff: Infinity, first: '' };
+      for (const rf of refFrames.slice(60, 64)) for (const px of ours) for (let off = 0; off <= 70; off++) {
+        const map = new Map(), back = new Map();
+        let diff = 0, first = '';
+        for (let y = 0; y < H && diff < best.diff; y++) for (let x = 0; x < 160; x++) {
+          const a = px[(y + off) * 160 + x], r = rf[y * W + x] & 0xffffff;
+          if (!map.has(a) && !back.has(r)) { map.set(a, r); back.set(r, a); }
+          if (map.get(a) !== r) { diff++; first ||= `Zeile ${y}, Pixel ${x}`; }
+        }
+        if (diff < best.diff) Object.assign(best, { diff, first });
+      }
+      const [pixels, why] = TS_EXPECTED[file] ?? [0, ''];
+      if (best.diff === 0) same++;
+      if (best.diff === pixels) { if (why) console.log(`  ${file}: weicht erwartungsgemäß ab (${pixels} Pixel): ${why}`); }
+      else unexpected.push(`${file}: weicht in ${best.diff} Pixeln ab, erwartet ${pixels}${best.first ? ` (zuerst ${best.first})` : ''}`);
+    }
+    console.log(`6502.ts: ${same} von ${files.length} gleich, unerwartete Abweichungen: ${unexpected.length}`);
+    for (const u of unexpected) console.log('  ' + u);
+    failed += unexpected.length;
+  }
+}
+
 if (process.env.OUT) writeFileSync(process.env.OUT, String(failed));
 process.exitCode = failed ? 1 : 0;

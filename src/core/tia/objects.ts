@@ -18,6 +18,20 @@
  *    then 8 bits of 1, 2 or 4 edges each,
  *  - missile / ball: a 1 edge lead, then `width` lit edges.
  *
+ * Two consequences of the stretched clocks and wide gates hanging off the counter phase (6502.ts
+ * TIA test ROMs nusiz_during_draw / resx_during_draw, which pin what its author observed on
+ * consoles; missingno-vcs-tests never change NUSIZ during a scan or reset a lit missile):
+ *  - The 2x / 4x serial clock is the counter's edges to an odd count / to count 3 mod 4 (1x: every
+ *    edge); the lag edge is the wait for the first of them. A NUSIZ write switches it two motion
+ *    edges after the write reaches the chip (HBLANK: the first two edges after the release), and a
+ *    running scan continues on the new grid (`Player.rescale`). Without a mid-scan write the edge
+ *    counts above are exactly this.
+ *  - A 4 / 8 clock missile gate closes on the edge after the first / second counter wrap that
+ *    follows its delivery (a wrap held by the RESMx level does not count). RESMx replants the
+ *    counter while the gate is open, so the gate stays lit up to the edge after its remaining
+ *    wraps on the new grid, and a reset does not kill it before its first pixel (`Bar.spans`).
+ *    1 and 2 clock gates take no wrap and keep the edge count and the kill.
+ *
  * HMOVE stuffs extra edges (see Tia). In HBLANK a stuff is a plain edge. Coincident with a
  * regular edge it merges into one stretched pulse whose second advance reaches the object only
  * if `mergeFires()` (and, for players, not `mergeBlocked()`); the stretched pulse then subsumes
@@ -35,12 +49,22 @@
  *    restarts the SEC shift (and the comb countdown) without clearing running latches; a strobe
  *    coinciding with H@2 is not sampled by it.
  *  - A missile START still in its lead when RESMx plants would go back into the pending latch,
- *    but the kill that precedes the plant always clears that lead first, so it never happens.
+ *    but the kill that precedes the plant always clears that lead first, so it never happens
+ *    (a wide gate is not killed: it is re-timed instead, see above).
+ *  - A copy START caught while a scan stretched by a mid-scan NUSIZ write still runs: the scan
+ *    goes on until the delivery wrap restarts the serialiser (6502.ts ends it one edge after the
+ *    catch; no hardware test decides it).
  */
 import type { StateReader, StateWriter } from '../types';
 
 /** Copy decode masks per NUSIZ (bit0: c = 16, bit1: c = 32, bit2: c = 64). */
 const COPY_MASK = new Uint8Array([0, 1, 2, 3, 4, 0, 6, 0]);
+
+/** Player pixel clocks per graphics bit for a NUSIZ value. */
+function scaleOf(v: number): number {
+  const n = v & 7;
+  return n === 5 ? 2 : n === 7 ? 4 : 1;
+}
 
 /** Whether a wrap to `c` (a multiple of 4) catches a START for the given copy mask. */
 function decodes(mask: number, c: number): boolean {
@@ -88,6 +112,9 @@ export class Player {
   wrapClk = -1;
   wrapPend = false;
   wrapDeliv = false;
+  /** Pending serial clock switch: edges left (0 = none) and the NUSIZ value. */
+  sw = 0;
+  swTo = 0;
   private uLead = -1;
   private uLag = 0;
   private uBit = 0;
@@ -97,14 +124,44 @@ export class Player {
     this.c = 0; this.pending = false; this.hold = false;
     this.lead = -1; this.lag = 0; this.bit = 0; this.left = 0;
     this.setNusiz(0); this.grpNew = 0; this.grpOld = 0; this.vdel = false; this.refp = false;
-    this.wrapClk = -1; this.wrapPend = false; this.wrapDeliv = false;
+    this.wrapClk = -1; this.wrapPend = false; this.wrapDeliv = false; this.sw = 0; this.swTo = 0;
     this.uLead = -1; this.uLag = 0; this.uBit = 0; this.uLeft = 0;
   }
 
   setNusiz(v: number): void {
+    this.setCopies(v);
+    this.scale = scaleOf(v);
+  }
+
+  /** Delayed NUSIZx: the copy decodes switch (the serial clock follows via `switchScale`). */
+  setCopies(v: number): void {
     this.nusiz = v & 7;
     this.copies = COPY_MASK[this.nusiz];
-    this.scale = this.nusiz === 5 ? 2 : this.nusiz === 7 ? 4 : 1;
+  }
+
+  /** NUSIZx write reaching the chip: the serial clock select switches after two more edges. */
+  switchScale(v: number): void {
+    this.sw = 2;
+    this.swTo = v & 7;
+  }
+
+  /**
+   * Serial clock switch. Its edges are phase locked to the position counter (2x: edges to an odd
+   * count, 4x: to count 3 mod 4), so a running scan keeps its bit and continues on the new grid:
+   * the lead is unchanged, the wait for the first serial edge (lag) and the clocks left of the bit
+   * shown come from the phase.
+   */
+  rescale(v: number): void {
+    const s = scaleOf(v);
+    if (s === this.scale) return;
+    this.scale = s;
+    const l = this.lead;
+    if (l < 0) return;
+    // Edges from the one producing counter value `to` up to the first serial edge (0: itself).
+    const wait = (to: number): number => (s === 1 ? 0 : s === 2 ? (to & 1) ^ 1 : (3 - to) & 3);
+    if (l > 0) { this.lag = wait(this.c + l); this.left = s; }
+    else if (this.lag > 0) { this.lag = 1 + wait(this.c + 1); this.left = s; }
+    else this.left = 1 + wait(this.c + 1);
   }
 
   /** 1 if the serialiser shows a set bit. */
@@ -130,7 +187,13 @@ export class Player {
     }
     const c = this.c === 159 ? 0 : this.c + 1;
     this.c = c;
-    return (c & 3) === 0 && !this.hold && this.wrap(c, clk);
+    if ((c & 3) === 0 && !this.hold) {
+      const dormant = this.wrap(c, clk);
+      if (this.sw !== 0 && --this.sw === 0) this.rescale(this.swTo);
+      return dormant;
+    }
+    if (this.sw !== 0 && --this.sw === 0) this.rescale(this.swTo);
+    return false;
   }
 
   private wrap(c: number, clk: number): boolean {
@@ -190,6 +253,7 @@ export class Player {
     w.u8(this.nusiz); w.u8(this.grpNew); w.u8(this.grpOld); w.bool(this.vdel); w.bool(this.refp);
     w.f64(this.wrapClk); w.bool(this.wrapPend); w.bool(this.wrapDeliv);
     w.i32(this.uLead); w.u8(this.uLag); w.u8(this.uBit); w.u8(this.uLeft);
+    w.u8(this.scale); w.u8(this.sw); w.u8(this.swTo);
   }
 
   loadState(r: StateReader): void {
@@ -198,6 +262,9 @@ export class Player {
     this.setNusiz(r.u8()); this.grpNew = r.u8(); this.grpOld = r.u8(); this.vdel = r.bool(); this.refp = r.bool();
     this.wrapClk = r.f64(); this.wrapPend = r.bool(); this.wrapDeliv = r.bool();
     this.uLead = r.i32(); this.uLag = r.u8(); this.uBit = Math.min(8, r.u8()); this.uLeft = r.u8();
+    const scale = r.u8();
+    this.scale = scale === 2 || scale === 4 ? scale : 1;
+    this.sw = Math.min(2, r.u8()); this.swTo = r.u8() & 7;
   }
 }
 
@@ -219,6 +286,11 @@ export class Bar {
   unshown = false;
   /** Width in clocks (1, 2, 4, 8) taken at the next delivery. */
   width = 1;
+  /**
+   * Missile width 4 / 8: counter wraps still to come before the gate closes (it closes on the
+   * edge after its last wrap). A held wrap does not count. 0 for narrow missiles and the ball.
+   */
+  spans = 0;
   /** Copy decode mask (missiles: from NUSIZ; ball: 0). */
   copies = 0;
   /** Output enable: missile ENAMx and not RESMPx; ball ENABL / VDELBL selected. */
@@ -240,6 +312,7 @@ export class Bar {
   private uLead = 0;
   private uLeft = 0;
   private uUnshown = false;
+  private uSpans = 0;
 
   constructor(readonly ball: boolean) {
     this.inertPhase = ball ? 4 : 1;
@@ -251,7 +324,7 @@ export class Bar {
     this.enabled = false; this.resmp = false; this.enNew = false; this.enOld = false; this.vdel = false;
     this.en = false;
     this.wrapClk = -1; this.wrapPend = false; this.wrapDeliv = false;
-    this.uLead = 0; this.uLeft = 0; this.uUnshown = false;
+    this.uLead = 0; this.uLeft = 0; this.uUnshown = false; this.spans = 0; this.uSpans = 0;
   }
 
   /** Missile: NUSIZ copies and width. */
@@ -286,12 +359,16 @@ export class Bar {
     this.wrapClk = clk;
     this.wrapPend = deliver;
     this.wrapDeliv = deliver;
+    const spans = this.spans;
+    this.uSpans = spans;
+    if (spans !== 0) this.spans = spans - 1;
     this.pending = decodes(this.copies, c);
     if (!deliver) return !this.pending && this.left === 0 && this.lead === 0;
     this.uLead = this.lead; this.uLeft = this.left; this.uUnshown = this.unshown;
     this.lead = 1;
     this.left = this.width;
     this.unshown = true;
+    this.spans = this.ball ? 0 : this.width >> 2;
     return false;
   }
 
@@ -299,18 +376,24 @@ export class Bar {
     if (this.wrapClk !== clk) return;
     this.wrapClk = -1;
     this.pending = this.wrapPend;
+    this.spans = this.uSpans;
     if (this.wrapDeliv) { this.lead = this.uLead; this.left = this.uLeft; this.unshown = this.uUnshown; }
   }
 
-  /** Reset strobe: clears a scan that has not shown a pixel yet. */
+  /** Reset strobe: clears a scan that has not shown a pixel yet (a wide missile gate stays open). */
   kill(): void {
-    if (this.lead !== 0 || this.unshown) { this.lead = 0; this.left = 0; this.unshown = false; }
+    if ((this.lead !== 0 || this.unshown) && this.spans === 0) { this.lead = 0; this.left = 0; this.unshown = false; }
   }
 
+  /**
+   * Counter plant. A wide missile gate still open is re-timed by the new counter: it stays lit
+   * up to the edge after its remaining wraps (count 0 phase 2: the wraps come 2 and 6 edges on).
+   */
   plant(): void {
     this.c = PLANT;
     this.hold = false;
     if (this.ball) this.pending = true;
+    else if (this.spans !== 0) { this.lead = 0; this.left = this.spans === 2 ? 7 : 3; this.unshown = false; }
   }
 
   mergeFires(): boolean {
@@ -324,6 +407,7 @@ export class Bar {
     w.bool(this.enNew); w.bool(this.enOld); w.bool(this.vdel);
     w.f64(this.wrapClk); w.bool(this.wrapPend); w.bool(this.wrapDeliv);
     w.u8(this.uLead); w.u8(this.uLeft); w.bool(this.uUnshown);
+    w.u8(this.spans); w.u8(this.uSpans);
   }
 
   loadState(r: StateReader): void {
@@ -336,6 +420,7 @@ export class Bar {
     this.enNew = r.bool(); this.enOld = r.bool(); this.vdel = r.bool();
     this.wrapClk = r.f64(); this.wrapPend = r.bool(); this.wrapDeliv = r.bool();
     this.uLead = r.u8() & 1; this.uLeft = r.u8() & 15; this.uUnshown = r.bool();
+    this.spans = Math.min(2, r.u8()); this.uSpans = Math.min(2, r.u8());
     this.updateEnable();
   }
 }

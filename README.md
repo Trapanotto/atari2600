@@ -38,10 +38,11 @@ Alle Tasten lassen sich in den Einstellungen ändern. Paddles laufen gleichzeiti
 
 ## Externe Tests
 
-`node scripts/external-tests.mjs` prüft den Emulator gegen zwei freie Testsammlungen. Sie liegen nicht im Repository, sondern werden in `tests/external/` erwartet:
+`node scripts/external-tests.mjs` prüft den Emulator gegen freie Testsammlungen. Sie liegen nicht im Repository, sondern werden in `tests/external/` erwartet:
 
 - `sst`: [SingleStepTests/65x02](https://github.com/SingleStepTests/65x02), Buszugriffe und Register je Takt für alle Opcodes
 - `vcs`: [missingno-vcs-tests](https://github.com/ajoneil/missingno-vcs-tests), Test-ROMs für TIA, RIOT, Kollisionen und Cartridges
+- `ts`: Bildvergleich der TIA-Test-ROMs von [6502.ts](https://github.com/6502ts/6502.ts) mit diesem Emulator als Referenz. Das npm-Paket `6502.ts` wird in `tests/external/ref6502ts/` oder über die Umgebungsvariable `REF_6502TS` erwartet und ist keine Abhängigkeit des Projekts.
 
 Ein Filter grenzt die Auswahl ein, zum Beispiel `node scripts/external-tests.mjs vcs tia-timing`.
 

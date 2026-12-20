@@ -482,6 +482,60 @@ describe('TIA object pipeline (missingno-vcs-tests mechanisms)', () => {
     }
   });
 
+  it('NUSIZ during a scan: the serial clock switches two edges after the write, on the counter phase', () => {
+    // 6502.ts nusiz_during_draw: GRP0 %01010101, 1x -> 2x. 2x serial edges are the edges to an odd count.
+    const run = (hmp: number, cycle: number): number[] => {
+      const t = make();
+      t.write(COLUP0, C0); t.write(GRP0, 0x55); t.write(HMP0, hmp);
+      wr(t, 40, RESP0, 0); // x = 57
+      finishLine(t);
+      wr(t, 3, HMOVE, 0); // HMP0 $F0 / $00: 58 / 57
+      finishLine(t);
+      wr(t, cycle, NUSIZ0, 5);
+      return litOf(finishLine(t), C0);
+    };
+    // Write while the START is still in its lead: the whole scan runs on the 2x clock.
+    expect(run(0xf0, 41)).toEqual([61, 62, 65, 66, 69, 70, 73, 74]);
+    // Bits 0..5 on the 1x clock (the last one, bit 5 at 62, through the two old edges), then 2x.
+    expect(run(0x00, 43)).toEqual([58, 60, 62, 64, 65]);
+    // Frozen in HBLANK, the two old edges come only after the release.
+    const t = make();
+    t.write(COLUP0, C0); t.write(GRP0, 0x55);
+    wr(t, 73, RESP0, 0); // x = 156: bits 4..7 continue on the next line
+    runLines(t, 2);
+    expect(litOf(finishLine(t), C0)).toEqual([1, 3, 157, 159]);
+    wr(t, 10, NUSIZ0, 5);
+    expect(litOf(finishLine(t), C0).filter((x) => x < 16)).toEqual([1, 2, 5, 6]);
+  });
+
+  it('RESMx during a wide missile re-times its gate to the wraps of the new counter', () => {
+    // 6502.ts resx_during_draw: the gate closes on the edge after its 1st (4 px) / 2nd (8 px) wrap.
+    const run = (nusiz: number, gap: number): number[] => {
+      const t = make();
+      t.write(COLUP0, C0); t.write(ENAM0, 2); t.write(NUSIZ0, nusiz);
+      wr(t, 45, RESM0, 0); // x = 71
+      finishLine(t);
+      wr(t, 45 + gap, RESM0, 0); // plant at x = 68 + 3 * gap
+      return litOf(finishLine(t), C0);
+    };
+    const span = (a: number, b: number): number[] => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+    // 8 px, the wrap at 8 px into the scan held by the strobe level: two wraps to go after the plant.
+    expect(run(0x30, 2)).toEqual(span(71, 80));
+    // 8 px, that wrap already counted: one to go.
+    expect(run(0x30, 3)).toEqual(span(71, 79));
+    // 4 px: its closing wrap held by the strobe level keeps it open for one more wrap.
+    expect(run(0x20, 2)).toEqual(span(71, 76));
+    expect(run(0x20, 3)).toEqual(span(71, 74)); // closed before the strobe
+    // HBLANK: a gate opened by the HMOVE stuffing and not lit yet is not killed by RESMx.
+    const t = make();
+    t.write(COLUP0, C0); t.write(ENAM0, 2); t.write(NUSIZ0, 0x30); t.write(HMM0, 0xa0); // 2 stuffs
+    wr(t, 5, RESM0, 0); // left edge, START pending
+    finishLine(t);
+    wr(t, 3, HMOVE, 0); // the second stuff delivers the START
+    wr(t, 15, RESM0, 0);
+    expect(litOf(finishLine(t), C0)).toEqual(span(8, 13));
+  });
+
   it('savestates taken at any colour clock of a stuck HMOVE train continue identically', () => {
     const setup = (): Tia => {
       const t = make();

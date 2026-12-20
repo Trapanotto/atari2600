@@ -27,7 +27,8 @@
  *
  * Collisions latch on every clock, HBLANK and comb included (the playfield is dark there); only
  * VBLANK gates the latch matrix. The model follows the hardware-verified missingno-vcs-tests and
- * the MIT-licensed missingno core that was aligned with them.
+ * the MIT-licensed missingno core that was aligned with them; cells those tests leave open
+ * (NUSIZ during a scan, RESMx during a wide missile) follow the 6502.ts TIA test ROMs (objects.ts).
  *
  * `revision` selects a chip variant (tia/revisions.ts): late registers use their own delay table,
  * late VDEL swaps are queued as internal entries, and the phase variants turn merged stuffs of an
@@ -604,8 +605,8 @@ export class Tia implements Stateful {
         this.dump = dump;
         break;
       }
-      case NUSIZ0: this.wakeOne(0); this.wakeOne(2); this.p0.setNusiz(v); this.m0.setNusiz(v); break;
-      case NUSIZ1: this.wakeOne(1); this.wakeOne(3); this.p1.setNusiz(v); this.m1.setNusiz(v); break;
+      case NUSIZ0: this.wakeOne(0); this.wakeOne(2); this.p0.setCopies(v); this.m0.setNusiz(v); break;
+      case NUSIZ1: this.wakeOne(1); this.wakeOne(3); this.p1.setCopies(v); this.m1.setNusiz(v); break;
       case CTRLPF:
         this.ctrlpf = v;
         this.bl.width = 1 << ((v >> 4) & 3);
@@ -688,6 +689,8 @@ export class Tia implements Stateful {
       // The decoded RESPx / RESMx strobe level rises a clock before this write lands and holds
       // the START decode until the plant: a wrap in the clock just run is retracted.
       if (addr >= RESP0 && addr <= RESM1) this.resetRise(addr);
+      // The player serial clock select follows NUSIZx two motion edges after the write.
+      else if (addr === NUSIZ0 || addr === NUSIZ1) { this.wakeOne(addr - NUSIZ0); (addr === NUSIZ0 ? this.p0 : this.p1).switchScale(value); }
       this.enqueue(addr, value, d);
       return;
     }
